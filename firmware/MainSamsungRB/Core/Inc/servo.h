@@ -28,8 +28,14 @@ extern "C" {
 #define SERVO_PWM_MAX_US               2500U
 #define SERVO_180_MAX_DEG              180.0f
 #define SERVO_270_MAX_DEG              270.0f
-#define SERVO_CLAMP_DEFAULT_OPEN_DEG   30.0f
-#define SERVO_CLAMP_DEFAULT_CLOSE_DEG  0.0f
+#define SERVO_CLAMP_DEFAULT_OPEN_DEG   35.0f  /* Physical KẸP VÀO angle on R1 linkage */
+#define SERVO_CLAMP_DEFAULT_CLOSE_DEG  0.0f   /* Physical NHẢ RA angle at boot / release */
+#define SERVO_CLAMP_LIFT_DELAY_MS      200U   /* Wait 300ms after clamping before lifting */
+#define SERVO_CLAMP_LIFT_DURATION_MS   100U   /* Lift upward for 100ms then stop */
+#define SERVO_CLAMP_LIFT_SPEED_SIGN    (+1.0f) /* +1.0f = DRIVE_CMD_SERVO1_FWD (Right Stick UP) */
+#define SERVO_R1_AUTO_START_HOLD_MS    1000U  /* Hold R1 >1.0s when releasing clamp (35->0 deg) to trigger R2 START */
+#define SERVO_R1_AUTO_START_REPEAT_MS  500U   /* Re-send R2 START pulse periodically while continuously held */
+#define SERVO_R1_AUTO_START_PULSE_MS   250U   /* Active START burst window (>= 5x20ms RF frames, then clean release) */
 #define SERVO_360_DEFAULT_HALF_SPAN_US 500U   /* 1000..2000 us continuous range (pass 1000 for 500..2500 us) */
 #define SERVO_DEFAULT_DEADBAND_PCT     2.0f
 
@@ -112,6 +118,52 @@ void Servo_StopAll360(void);
 
 HAL_StatusTypeDef Servo_WriteRawUs(Servo_Channel_t ch, uint16_t pulse_us);
 bool Servo_GetState(Servo_Channel_t ch, Servo_ChannelState_t *out_state);
+
+typedef enum
+{
+  SERVO_CLAMP_LIFT_IDLE       = 0U,
+  SERVO_CLAMP_LIFT_WAIT_CLAMP = 1U,
+  SERVO_CLAMP_LIFT_RAISING    = 2U
+} Servo_ClampLiftPhase_t;
+
+typedef struct
+{
+  Servo_ClampLiftPhase_t phase;
+  uint32_t               phase_start_ms;
+} Servo_ClampLiftSeq_t;
+
+/* Initializes/resets the non-blocking clamp-then-lift sequence state */
+void Servo_ClampLiftInit(Servo_ClampLiftSeq_t *seq);
+
+/* Starts 0.7s clamp-grip delay followed by 0.5s lift when clamp closes */
+void Servo_ClampLiftTriggerClose(Servo_ClampLiftSeq_t *seq, uint32_t now_ms);
+
+/* Cancels any pending delay or active auto-lift immediately */
+void Servo_ClampLiftCancel(Servo_ClampLiftSeq_t *seq);
+
+/* Advances state machine at now_ms; returns true while lift motor must run upward */
+bool Servo_ClampLiftStep(Servo_ClampLiftSeq_t *seq, uint32_t now_ms, float *out_lift_dir);
+
+typedef struct
+{
+  bool     release_hold_armed;
+  bool     auto_start_fired;
+  bool     pulse_active;
+  uint32_t hold_start_ms;
+  uint32_t pulse_until_ms;
+} Servo_R1ReleaseAuto_t;
+
+/* Initializes/resets the R1 clamp-release >1s auto-START trigger state */
+void Servo_R1ReleaseAutoInit(Servo_R1ReleaseAuto_t *seq);
+void Servo_R1ReleaseAutoReset(Servo_R1ReleaseAuto_t *seq);
+
+/* Steps R1 long-release trigger at now_ms.
+ * Arms ONLY when r1_toggle_to_open is true (transitioning from clamped -> open)
+ * and asserts true if held > SERVO_R1_AUTO_START_HOLD_MS (for >= PULSE_MS). */
+bool Servo_R1ReleaseAutoStep(Servo_R1ReleaseAuto_t *seq,
+                             bool r1_pressed,
+                             bool r1_toggle_to_open,
+                             uint32_t now_ms);
 
 #ifdef __cplusplus
 }
