@@ -125,7 +125,7 @@ int main(void) {
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick.
    */
-	HAL_Init();
+  HAL_Init();
 
   /* USER CODE BEGIN Init */
 
@@ -198,9 +198,20 @@ int main(void) {
 
       /* Encode mutually-exclusive uint8_t command code via if/else-if
        * (RB2026_TX_PS2_R1 style): eliminates bitmask overlaps and bit flips.
-       * Debounce R1 across 2 consecutive 10 ms SPI polls to suppress contact/SPI glitches. */
+       * Debounce R1 across 4 consecutive 10 ms polls (~30-40 ms) so L1+R1
+       * uneven press never misfires R1 clamp, and lock out R1 until release
+       * after L1+R1. */
+      uint8_t b0_poll = (uint8_t)(du.button[0] & (uint8_t)(~0x02U));
       static uint8_t s_r1_poll_cnt = 0U;
-      if ((du.button[0] == 0U) && (du.button[1] == RF_TDK_CMD_R1_CLAMP)) {
+      static bool s_r1_lockout_until_release = false;
+      if ((du.button[1] & RF_TDK_CMD_R1_CLAMP) == 0U) {
+        s_r1_lockout_until_release = false;
+      }
+      if ((du.button[1] & RF_TDK_CMD_L1_R1_SLOW) == RF_TDK_CMD_L1_R1_SLOW) {
+        s_r1_lockout_until_release = true;
+      }
+      if (!s_r1_lockout_until_release && (b0_poll == 0U) &&
+          (du.button[1] == RF_TDK_CMD_R1_CLAMP)) {
         if (s_r1_poll_cnt < 255U) {
           s_r1_poll_cnt++;
         }
@@ -231,8 +242,10 @@ int main(void) {
           cmd_code = RF_TDK_CMD_L1_L2;
         } else if (du.button[1] == RF_TDK_CMD_L1_R2) {
           cmd_code = RF_TDK_CMD_L1_R2;
+        } else if (du.button[1] == RF_TDK_CMD_L1_R1_SLOW) {
+          cmd_code = RF_TDK_CMD_L1_R1_SLOW;
         } else if (du.button[1] == RF_TDK_CMD_R1_CLAMP) {
-          if (s_r1_poll_cnt >= 2U) {
+          if (!s_r1_lockout_until_release && (s_r1_poll_cnt >= 4U)) {
             cmd_code = RF_TDK_CMD_R1_CLAMP;
           }
         } else if (du.button[1] == RF_TDK_CMD_TRIANGLE) {
@@ -253,21 +266,35 @@ int main(void) {
           cmd_code = RF_TDK_CMD_L1_SQUARE;
         }
 
-        /* Right Stick (du.data2) servo commands */
-        if (du.data2[0] < 20U) {
-          cmd_code = RF_TDK_CMD_SERVO1_FWD;
+        /* Right Stick (du.data2) servo commands — preserve L1 3x boost or L1+R1
+         * 20% slow */
+        bool l1_boost = (cmd_code == RF_TDK_CMD_L1_BOOST);
+        bool l1_r1_slow = (cmd_code == RF_TDK_CMD_L1_R1_SLOW);
+        if (du.data2[1] < 20U) {
+			 cmd_code = l1_r1_slow ? RF_TDK_CMD_L1_R1_SERVO2_FWD
+								   : (l1_boost ? RF_TDK_CMD_L1_SERVO2_FWD
+											   : RF_TDK_CMD_SERVO2_FWD);
+		   } else if (du.data2[1] > 80U) {
+			 cmd_code = l1_r1_slow ? RF_TDK_CMD_L1_R1_SERVO2_REV
+								   : (l1_boost ? RF_TDK_CMD_L1_SERVO2_REV
+											   : RF_TDK_CMD_SERVO2_REV);
+		   }
+		   else if (du.data2[0] < 20U) {
+          cmd_code = l1_r1_slow ? RF_TDK_CMD_L1_R1_SERVO1_FWD
+                                : (l1_boost ? RF_TDK_CMD_L1_SERVO1_FWD
+                                            : RF_TDK_CMD_SERVO1_FWD);
         } else if (du.data2[0] > 80U) {
-          cmd_code = RF_TDK_CMD_SERVO1_REV;
-        } else if (du.data2[1] < 20U) {
-          cmd_code = RF_TDK_CMD_SERVO2_FWD;
-        } else if (du.data2[1] > 80U) {
-          cmd_code = RF_TDK_CMD_SERVO2_REV;
+          cmd_code = l1_r1_slow ? RF_TDK_CMD_L1_R1_SERVO1_REV
+                                : (l1_boost ? RF_TDK_CMD_L1_SERVO1_REV
+                                            : RF_TDK_CMD_SERVO1_REV);
         }
-
-        /* Center/D-pad buttons (du.button[0]) & PB3 button override into disjoint [140..213] codes */
+        /* Center/D-pad buttons (du.button[0]) & PB3 button override into
+         * disjoint [140..213] codes. Mask out L3 (bit 1 = 0x02) so accidental
+         * left-stick click is disabled and never blocks L1/servo. */
+        uint8_t b0 = (uint8_t)(du.button[0] & (uint8_t)(~0x02U));
         if (btn_pressed != 0U) {
           cmd_code = RF_TDK_CMD_START_AUTO;
-        } else if (du.button[0] == 1U) {
+        } else if (b0 == 1U) {
           if (du.button[1] == 0U) {
             cmd_code = RF_TDK_CMD_SELECT;
           } else if (du.button[1] == 4U) {
@@ -275,21 +302,19 @@ int main(void) {
           } else if (du.button[1] == 8U) {
             cmd_code = RF_TDK_CMD_SELECT_R1;
           }
-        } else if (du.button[0] == 9U) {
+        } else if (b0 == 9U) {
           cmd_code = RF_TDK_CMD_SELECT_START;
-        } else if (du.button[0] == 2U) {
-          cmd_code = RF_TDK_CMD_L3;
-        } else if (du.button[0] == 4U) {
+        } else if (b0 == 4U) {
           cmd_code = RF_TDK_CMD_R3;
-        } else if (du.button[0] == 8U) {
+        } else if (b0 == 8U) {
           cmd_code = RF_TDK_CMD_START_AUTO;
-        } else if (du.button[0] == 16U) {
+        } else if (b0 == 16U) {
           cmd_code = RF_TDK_CMD_DPAD_UP;
-        } else if (du.button[0] == 32U) {
+        } else if (b0 == 32U) {
           cmd_code = RF_TDK_CMD_DPAD_RIGHT;
-        } else if (du.button[0] == 64U) {
+        } else if (b0 == 64U) {
           cmd_code = RF_TDK_CMD_DPAD_DOWN;
-        } else if (du.button[0] == 128U) {
+        } else if (b0 == 128U) {
           cmd_code = RF_TDK_CMD_DPAD_LEFT;
         }
 
