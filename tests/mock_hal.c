@@ -27,6 +27,7 @@ TIM_TypeDef   g_mock_tim12;
 
 Mock_VL53L1X_t g_mock_vl53[MOCK_VL53_MAX_SENSORS];
 Mock_BNO055_t  g_mock_bno;
+Mock_BNO08X_t  g_mock_bno08x;
 uint32_t       g_mock_i2c_recover_calls = 0U;
 uint32_t       g_mock_uart_abort_rx_calls = 0U;
 
@@ -206,9 +207,11 @@ void MockHal_ResetAll(void)
   memset(&g_mock_tim12, 0, sizeof(g_mock_tim12));
   memset(g_mock_vl53, 0, sizeof(g_mock_vl53));
   memset(&g_mock_bno, 0, sizeof(g_mock_bno));
+  memset(&g_mock_bno08x, 0, sizeof(g_mock_bno08x));
 
-  g_mock_bno.addr_8bit  = 0x50U; /* 0x28 << 1 */
-  g_mock_bno.calib_stat = 0xFFU;
+  g_mock_bno.addr_8bit    = 0x50U; /* 0x28 << 1 */
+  g_mock_bno.calib_stat   = 0xFFU;
+  g_mock_bno08x.addr_8bit = 0x94U; /* 0x4A << 1 */
   g_mock_i2c_recover_calls = 0U;
   g_mock_uart_abort_rx_calls = 0U;
   s_tick_ms = 0U;
@@ -471,6 +474,7 @@ HAL_StatusTypeDef HAL_I2C_DeInit(I2C_HandleTypeDef *hi2c)
   if (hi2c->Instance == I2C3)
   {
     g_mock_bno.bus_stuck = false;
+    g_mock_bno08x.bus_stuck = false;
   }
   hi2c->ErrorCode = HAL_I2C_ERROR_NONE;
   hi2c->State     = HAL_I2C_STATE_READY;
@@ -533,31 +537,9 @@ HAL_StatusTypeDef HAL_I2C_IsDeviceReady(I2C_HandleTypeDef *hi2c, uint16_t DevAdd
   return HAL_ERROR;
 }
 
-HAL_StatusTypeDef HAL_I2C_Master_Transmit(I2C_HandleTypeDef *hi2c, uint16_t DevAddress, uint8_t *pData, uint16_t Size, uint32_t Timeout)
-{
-  if ((Size == 0U) || (pData == NULL))
-  {
-    return HAL_ERROR;
-  }
-  return HAL_I2C_Mem_Write(hi2c, DevAddress, pData[0], I2C_MEMADD_SIZE_8BIT,
-                           (Size > 1U) ? &pData[1] : pData,
-                           (Size > 1U) ? (uint16_t)(Size - 1U) : 0U,
-                           Timeout);
-}
-
-HAL_StatusTypeDef HAL_I2C_Master_Receive(I2C_HandleTypeDef *hi2c, uint16_t DevAddress, uint8_t *pData, uint16_t Size, uint32_t Timeout)
-{
-  return HAL_I2C_Mem_Read(hi2c, DevAddress, g_mock_bno.last_reg, I2C_MEMADD_SIZE_8BIT, pData, Size, Timeout);
-}
-
-static void bno_encode_i16_le(uint8_t *dst, float deg)
-{
-  int16_t v = (int16_t)(deg * 16.0f);
-  dst[0] = (uint8_t)((uint16_t)v & 0xFFU);
-  dst[1] = (uint8_t)(((uint16_t)v >> 8U) & 0xFFU);
-}
-
-static void bno_encode_quat_le(uint8_t *page0, float yaw_deg, float pitch_deg, float roll_deg)
+static void bno_euler_to_quat_q14(float yaw_deg, float pitch_deg, float roll_deg,
+                                  int16_t *w_lsb, int16_t *x_lsb,
+                                  int16_t *y_lsb, int16_t *z_lsb)
 {
   float cy = cosf(yaw_deg * 0.5f * (3.141592653589793f / 180.0f));
   float sy = sinf(yaw_deg * 0.5f * (3.141592653589793f / 180.0f));
@@ -571,10 +553,16 @@ static void bno_encode_quat_le(uint8_t *page0, float yaw_deg, float pitch_deg, f
   float qy = cr * sp * cy + sr * cp * sy;
   float qz = cr * cp * sy - sr * sp * cy;
 
-  int16_t w_lsb = (int16_t)(qw * 16384.0f);
-  int16_t x_lsb = (int16_t)(qx * 16384.0f);
-  int16_t y_lsb = (int16_t)(qy * 16384.0f);
-  int16_t z_lsb = (int16_t)(qz * 16384.0f);
+  *w_lsb = (int16_t)(qw * 16384.0f);
+  *x_lsb = (int16_t)(qx * 16384.0f);
+  *y_lsb = (int16_t)(qy * 16384.0f);
+  *z_lsb = (int16_t)(qz * 16384.0f);
+}
+
+static void bno_encode_quat_le(uint8_t *page0, float yaw_deg, float pitch_deg, float roll_deg)
+{
+  int16_t w_lsb = 0, x_lsb = 0, y_lsb = 0, z_lsb = 0;
+  bno_euler_to_quat_q14(yaw_deg, pitch_deg, roll_deg, &w_lsb, &x_lsb, &y_lsb, &z_lsb);
 
   page0[0x20] = (uint8_t)((uint16_t)w_lsb & 0xFFU);
   page0[0x21] = (uint8_t)(((uint16_t)w_lsb >> 8U) & 0xFFU);
@@ -584,6 +572,136 @@ static void bno_encode_quat_le(uint8_t *page0, float yaw_deg, float pitch_deg, f
   page0[0x25] = (uint8_t)(((uint16_t)y_lsb >> 8U) & 0xFFU);
   page0[0x26] = (uint8_t)((uint16_t)z_lsb & 0xFFU);
   page0[0x27] = (uint8_t)(((uint16_t)z_lsb >> 8U) & 0xFFU);
+}
+
+HAL_StatusTypeDef HAL_I2C_Master_Transmit(I2C_HandleTypeDef *hi2c, uint16_t DevAddress, uint8_t *pData, uint16_t Size, uint32_t Timeout)
+{
+  if ((hi2c == NULL) || (Size == 0U) || (pData == NULL))
+  {
+    return HAL_ERROR;
+  }
+  if ((hi2c->Instance == I2C3) && g_mock_bno08x.present &&
+      ((uint8_t)(DevAddress & 0xFEU) == g_mock_bno08x.addr_8bit))
+  {
+    if (g_mock_bno08x.bus_stuck)
+    {
+      hi2c->ErrorCode = HAL_I2C_ERROR_TIMEOUT;
+      return HAL_TIMEOUT;
+    }
+    if (g_mock_bno08x.nack_remaining > 0U)
+    {
+      g_mock_bno08x.nack_remaining--;
+      hi2c->ErrorCode = HAL_I2C_ERROR_AF;
+      return HAL_ERROR;
+    }
+    if ((Size >= 6U) && (pData[2] == 0x02U) && (pData[4] == 0xFDU))
+    {
+      g_mock_bno08x.last_report_id = pData[5];
+      g_mock_bno08x.set_feature_calls++;
+    }
+    else if ((Size >= 13U) && (pData[2] == 0x02U) && (pData[4] == 0xF2U) && (pData[6] == 0x07U))
+    {
+      g_mock_bno08x.cal_accel_en   = (pData[7] != 0U);
+      g_mock_bno08x.cal_gyro_en    = (pData[8] != 0U);
+      g_mock_bno08x.cal_mag_en     = (pData[9] != 0U);
+      g_mock_bno08x.cal_planar_en  = (pData[11] != 0U);
+      g_mock_bno08x.cal_ontable_en = (pData[12] != 0U);
+      g_mock_bno08x.me_cal_calls++;
+    }
+    else if ((Size >= 7U) && (pData[2] == 0x02U) && (pData[4] == 0xF2U) && (pData[6] == 0x06U))
+    {
+      g_mock_bno08x.save_dcd_calls++;
+    }
+    else if ((Size >= 7U) && (pData[2] == 0x02U) && (pData[4] == 0xF2U) && (pData[6] == 0x0BU))
+    {
+      g_mock_bno08x.clear_dcd_calls++;
+      g_mock_bno08x.accuracy = 0U;
+      g_mock_bno08x.last_report_id = 0U;
+      g_mock_bno08x.cal_accel_en = false;
+      g_mock_bno08x.cal_gyro_en = false;
+      g_mock_bno08x.cal_mag_en = false;
+    }
+    hi2c->ErrorCode = HAL_I2C_ERROR_NONE;
+    return HAL_OK;
+  }
+  return HAL_I2C_Mem_Write(hi2c, DevAddress, pData[0], I2C_MEMADD_SIZE_8BIT,
+                           (Size > 1U) ? &pData[1] : pData,
+                           (Size > 1U) ? (uint16_t)(Size - 1U) : 0U,
+                           Timeout);
+}
+
+HAL_StatusTypeDef HAL_I2C_Master_Receive(I2C_HandleTypeDef *hi2c, uint16_t DevAddress, uint8_t *pData, uint16_t Size, uint32_t Timeout)
+{
+  if ((hi2c != NULL) && (pData != NULL) && (hi2c->Instance == I2C3) &&
+      ((uint8_t)(DevAddress & 0xFEU) == g_mock_bno08x.addr_8bit))
+  {
+    if (!g_mock_bno08x.present)
+    {
+      hi2c->ErrorCode = HAL_I2C_ERROR_AF;
+      return HAL_ERROR;
+    }
+    if (g_mock_bno08x.bus_stuck)
+    {
+      hi2c->ErrorCode = HAL_I2C_ERROR_TIMEOUT;
+      return HAL_TIMEOUT;
+    }
+    if (g_mock_bno08x.nack_remaining > 0U)
+    {
+      g_mock_bno08x.nack_remaining--;
+      hi2c->ErrorCode = HAL_I2C_ERROR_AF;
+      return HAL_ERROR;
+    }
+    memset(pData, 0, Size);
+    if ((g_mock_bno08x.last_report_id != 0U) && (Size >= 21U))
+    {
+      uint16_t plen = (g_mock_bno08x.last_report_id == 0x05U) ? 23U : 21U;
+      pData[0] = (uint8_t)(plen & 0xFFU);
+      pData[1] = 0U;
+      pData[2] = 3U; /* BNO08X_CHANNEL_REPORTS */
+      pData[3] = 1U;
+      pData[4] = 0xFBU; /* BNO08X_REPORT_BASE_TS */
+      uint16_t idx = 9U;
+      if (idx + 12U <= Size)
+      {
+        pData[idx] = g_mock_bno08x.last_report_id;
+        pData[idx + 1U] = 0U;
+        pData[idx + 2U] = g_mock_bno08x.accuracy & 0x03U;
+        pData[idx + 3U] = 0U;
+        int16_t w_lsb = 0, x_lsb = 0, y_lsb = 0, z_lsb = 0;
+        if (g_mock_bno08x.corrupt_quat_once)
+        {
+          g_mock_bno08x.corrupt_quat_once = false;
+          w_lsb = 16384;
+          x_lsb = 32767;
+          y_lsb = 32767;
+          z_lsb = 0;
+        }
+        else
+        {
+          bno_euler_to_quat_q14(g_mock_bno08x.yaw_deg, g_mock_bno08x.pitch_deg,
+                                g_mock_bno08x.roll_deg, &w_lsb, &x_lsb, &y_lsb, &z_lsb);
+        }
+        pData[idx + 4U]  = (uint8_t)((uint16_t)x_lsb & 0xFFU);
+        pData[idx + 5U]  = (uint8_t)(((uint16_t)x_lsb >> 8U) & 0xFFU);
+        pData[idx + 6U]  = (uint8_t)((uint16_t)y_lsb & 0xFFU);
+        pData[idx + 7U]  = (uint8_t)(((uint16_t)y_lsb >> 8U) & 0xFFU);
+        pData[idx + 8U]  = (uint8_t)((uint16_t)z_lsb & 0xFFU);
+        pData[idx + 9U]  = (uint8_t)(((uint16_t)z_lsb >> 8U) & 0xFFU);
+        pData[idx + 10U] = (uint8_t)((uint16_t)w_lsb & 0xFFU);
+        pData[idx + 11U] = (uint8_t)(((uint16_t)w_lsb >> 8U) & 0xFFU);
+      }
+    }
+    hi2c->ErrorCode = HAL_I2C_ERROR_NONE;
+    return HAL_OK;
+  }
+  return HAL_I2C_Mem_Read(hi2c, DevAddress, g_mock_bno.last_reg, I2C_MEMADD_SIZE_8BIT, pData, Size, Timeout);
+}
+
+static void bno_encode_i16_le(uint8_t *dst, float deg)
+{
+  int16_t v = (int16_t)(deg * 16.0f);
+  dst[0] = (uint8_t)((uint16_t)v & 0xFFU);
+  dst[1] = (uint8_t)(((uint16_t)v >> 8U) & 0xFFU);
 }
 
 HAL_StatusTypeDef HAL_I2C_Mem_Write(I2C_HandleTypeDef *hi2c, uint16_t DevAddress, uint16_t MemAddress,

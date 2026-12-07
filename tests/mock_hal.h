@@ -334,8 +334,32 @@ typedef struct
   uint8_t  last_reg;
 } Mock_BNO055_t;
 
+typedef struct
+{
+  bool     present;
+  uint8_t  addr_8bit;
+  float    yaw_deg;
+  float    roll_deg;
+  float    pitch_deg;
+  uint8_t  accuracy;
+  uint8_t  last_report_id;
+  bool     cal_accel_en;
+  bool     cal_gyro_en;
+  bool     cal_mag_en;
+  bool     cal_planar_en;
+  bool     cal_ontable_en;
+  uint32_t set_feature_calls;
+  uint32_t me_cal_calls;
+  uint32_t save_dcd_calls;
+  uint32_t clear_dcd_calls;
+  uint32_t nack_remaining;
+  bool     bus_stuck;
+  bool     corrupt_quat_once;
+} Mock_BNO08X_t;
+
 extern Mock_VL53L1X_t g_mock_vl53[MOCK_VL53_MAX_SENSORS];
 extern Mock_BNO055_t  g_mock_bno;
+extern Mock_BNO08X_t  g_mock_bno08x;
 extern uint32_t       g_mock_i2c_recover_calls;
 extern uint32_t       g_mock_uart_abort_rx_calls;
 
