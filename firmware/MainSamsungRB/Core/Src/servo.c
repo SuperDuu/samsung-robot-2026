@@ -436,3 +436,135 @@ bool Servo_GetState(Servo_Channel_t ch, Servo_ChannelState_t *out_state)
   *out_state = s_servo.ch[ch];
   return true;
 }
+
+void Servo_ClampLiftInit(Servo_ClampLiftSeq_t *seq)
+{
+  if (seq == NULL)
+  {
+    return;
+  }
+  seq->phase = SERVO_CLAMP_LIFT_IDLE;
+  seq->phase_start_ms = 0U;
+}
+
+void Servo_ClampLiftTriggerClose(Servo_ClampLiftSeq_t *seq, uint32_t now_ms)
+{
+  if (seq == NULL)
+  {
+    return;
+  }
+  seq->phase = SERVO_CLAMP_LIFT_WAIT_CLAMP;
+  seq->phase_start_ms = now_ms;
+}
+
+void Servo_ClampLiftCancel(Servo_ClampLiftSeq_t *seq)
+{
+  Servo_ClampLiftInit(seq);
+}
+
+bool Servo_ClampLiftStep(Servo_ClampLiftSeq_t *seq, uint32_t now_ms, float *out_lift_dir)
+{
+  if (out_lift_dir != NULL)
+  {
+    *out_lift_dir = 0.0f;
+  }
+  if (seq == NULL)
+  {
+    return false;
+  }
+
+  if (seq->phase == SERVO_CLAMP_LIFT_WAIT_CLAMP)
+  {
+    if ((uint32_t)(now_ms - seq->phase_start_ms) >= SERVO_CLAMP_LIFT_DELAY_MS)
+    {
+      seq->phase = SERVO_CLAMP_LIFT_RAISING;
+      seq->phase_start_ms = now_ms;
+    }
+    else
+    {
+      return false;
+    }
+  }
+
+  if (seq->phase == SERVO_CLAMP_LIFT_RAISING)
+  {
+    if ((uint32_t)(now_ms - seq->phase_start_ms) >= SERVO_CLAMP_LIFT_DURATION_MS)
+    {
+      seq->phase = SERVO_CLAMP_LIFT_IDLE;
+      seq->phase_start_ms = 0U;
+      return false;
+    }
+    if (out_lift_dir != NULL)
+    {
+      *out_lift_dir = SERVO_CLAMP_LIFT_SPEED_SIGN;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+void Servo_R1ReleaseAutoInit(Servo_R1ReleaseAuto_t *seq)
+{
+  if (seq == NULL)
+  {
+    return;
+  }
+  seq->release_hold_armed = false;
+  seq->auto_start_fired   = false;
+  seq->pulse_active       = false;
+  seq->hold_start_ms      = 0U;
+  seq->pulse_until_ms     = 0U;
+}
+
+void Servo_R1ReleaseAutoReset(Servo_R1ReleaseAuto_t *seq)
+{
+  Servo_R1ReleaseAutoInit(seq);
+}
+
+bool Servo_R1ReleaseAutoStep(Servo_R1ReleaseAuto_t *seq,
+                             bool r1_pressed,
+                             bool r1_toggle_to_open,
+                             uint32_t now_ms)
+{
+  if (seq == NULL)
+  {
+    return false;
+  }
+
+  if (r1_toggle_to_open && r1_pressed)
+  {
+    seq->release_hold_armed = true;
+    seq->auto_start_fired   = false;
+    seq->hold_start_ms      = now_ms;
+  }
+
+  if (!r1_pressed)
+  {
+    seq->release_hold_armed = false;
+    seq->auto_start_fired   = false;
+  }
+  else if (seq->release_hold_armed)
+  {
+    uint32_t hold_elapsed = (uint32_t)(now_ms - seq->hold_start_ms);
+    bool first_due =
+        !seq->auto_start_fired && (hold_elapsed > SERVO_R1_AUTO_START_HOLD_MS);
+    bool repeat_due =
+        seq->auto_start_fired && (hold_elapsed >= SERVO_R1_AUTO_START_REPEAT_MS);
+
+    if (first_due || repeat_due)
+    {
+      seq->auto_start_fired = true;
+      seq->hold_start_ms    = now_ms;
+      seq->pulse_active     = true;
+      seq->pulse_until_ms   = now_ms + SERVO_R1_AUTO_START_PULSE_MS;
+    }
+  }
+
+  if (seq->pulse_active && ((int32_t)(now_ms - seq->pulse_until_ms) >= 0))
+  {
+    seq->pulse_active = false;
+  }
+
+  return seq->pulse_active;
+}
