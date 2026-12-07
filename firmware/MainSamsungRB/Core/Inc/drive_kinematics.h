@@ -29,6 +29,9 @@ extern "C" {
 #define DRIVE_OMNI_NORM_RPMX10           2500.0f
 #define DRIVE_OMNI_BOOST_RPMX10          3800.0f
 #define DRIVE_PS2_DEADBAND               10.0f
+#define DRIVE_OMNI_NORMAL_FWD_SCALE      1.20f   /* Normal slow mode boosts forward/reverse stick by +20% (~40% gear equiv); L1 fast keeps 100% */
+#define DRIVE_OMNI_NORMAL_STRAFE_SCALE   0.80f   /* Normal slow mode reduces sideways strafe stick to 80% (-20%); L1 fast keeps 100% */
+#define DRIVE_OMNI_NORMAL_DIAG_SCALE     0.70f   /* Normal slow mode scales 45-deg diagonal stick to 70% (-30%); L1 fast mode keeps 100% */
 #define DRIVE_OMNI_DPAD_PCT              100.0f  /* Directional unit vector for D-pad crawl */
 #define DRIVE_OMNI_OMEGA_MAX             65.0f
 #define DRIVE_OMNI_OMEGA_SCALE_RPMX10    2000.0f /* Fixed 200 RPM full-scale (2.0 RPM per 1%), decoupled from Gear! */
@@ -39,7 +42,7 @@ extern "C" {
 
 #define DRIVE_OMNI_GEAR_COUNT            4U
 #define DRIVE_OMNI_DEFAULT_GEAR          0U      /* 33% default base speed tier (3x boost with L1 reaches 100%) */
-#define DRIVE_OMNI_CRAWL_PCT             22U     /* Precision crawl speed tuned by operator on field */
+#define DRIVE_OMNI_CRAWL_PCT             30U     /* Precision crawl speed tuned by operator on field */
 #define DRIVE_OMNI_TRIM_ROT_PCT          10.0f   /* 20 RPM fine yaw adjustment (10% of 2000 rpm_x10) */
 #define DRIVE_OMNI_BOOST_ROT_PCT         25.0f   /* 75 RPM fast yaw rotation when L1 boost is held (25% of 3000 rpm_x10) */
 #define DRIVE_OMNI_BOOST_OMEGA_MAX       85.0f   /* 85% maximum rotation cap during boosted turns */
@@ -60,6 +63,7 @@ extern "C" {
 #define DRIVE_OMNI_HEADING_RAMP_TICKS    100U    /* 100 ticks at 100 Hz = 1000 ms button rotation window */
 #define DRIVE_OMNI_HEADING_SLEW          0.10f   /* rad_dh low-pass alpha (0.1f matching RBC2026_MAINBOARD_R1) */
 #define DRIVE_OMNI_HEADING_LEAD_CAP_DEG  20.0f   /* Anti-windup cap while rotating */
+#define DRIVE_OMNI_L2R2_TRIM_MAX_DEG     25.0f   /* Max |heading_trim_deg| L2/R2 absorbs before steering target (blocks 180-deg flip) */
 
 #define DRIVE_LINE_KP_DEFAULT            18
 #define DRIVE_LINE_KD_DEFAULT            8
@@ -97,6 +101,7 @@ extern "C" {
 #define DRIVE_CMD_L1_L2                  5U
 #define DRIVE_CMD_L1_R2                  6U
 #define DRIVE_CMD_R1_CLAMP               8U
+#define DRIVE_CMD_L1_R1_SLOW             12U
 #define DRIVE_CMD_TRIANGLE               16U
 #define DRIVE_CMD_L1_TRIANGLE            20U
 #define DRIVE_CMD_CIRCLE                 32U
@@ -116,10 +121,18 @@ extern "C" {
 #define DRIVE_CMD_SERVO1_REV             201U
 #define DRIVE_CMD_SERVO2_FWD             202U
 #define DRIVE_CMD_SERVO2_REV             203U
+#define DRIVE_CMD_L1_SERVO1_FWD          204U
+#define DRIVE_CMD_L1_SERVO1_REV          205U
+#define DRIVE_CMD_L1_SERVO2_FWD          206U
+#define DRIVE_CMD_L1_SERVO2_REV          207U
 #define DRIVE_CMD_DPAD_UP                210U
 #define DRIVE_CMD_DPAD_RIGHT             211U
 #define DRIVE_CMD_DPAD_DOWN              212U
 #define DRIVE_CMD_DPAD_LEFT              213U
+#define DRIVE_CMD_L1_R1_SERVO1_FWD       214U
+#define DRIVE_CMD_L1_R1_SERVO1_REV       215U
+#define DRIVE_CMD_L1_R1_SERVO2_FWD       216U
+#define DRIVE_CMD_L1_R1_SERVO2_REV       217U
 #define DRIVE_CMD_TAG_XOR                0xA5U
 
 typedef struct
