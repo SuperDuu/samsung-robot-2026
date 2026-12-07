@@ -80,6 +80,7 @@ typedef enum
 #define RF_TDK_CMD_L1_L2           5U
 #define RF_TDK_CMD_L1_R2           6U
 #define RF_TDK_CMD_R1_CLAMP        8U
+#define RF_TDK_CMD_L1_R1_SLOW      12U
 #define RF_TDK_CMD_TRIANGLE        16U
 #define RF_TDK_CMD_L1_TRIANGLE     20U
 #define RF_TDK_CMD_CIRCLE          32U
@@ -99,10 +100,18 @@ typedef enum
 #define RF_TDK_CMD_SERVO1_REV      201U
 #define RF_TDK_CMD_SERVO2_FWD      202U
 #define RF_TDK_CMD_SERVO2_REV      203U
+#define RF_TDK_CMD_L1_SERVO1_FWD   204U
+#define RF_TDK_CMD_L1_SERVO1_REV   205U
+#define RF_TDK_CMD_L1_SERVO2_FWD   206U
+#define RF_TDK_CMD_L1_SERVO2_REV   207U
 #define RF_TDK_CMD_DPAD_UP         210U
 #define RF_TDK_CMD_DPAD_RIGHT      211U
 #define RF_TDK_CMD_DPAD_DOWN       212U
 #define RF_TDK_CMD_DPAD_LEFT       213U
+#define RF_TDK_CMD_L1_R1_SERVO1_FWD 214U
+#define RF_TDK_CMD_L1_R1_SERVO1_REV 215U
+#define RF_TDK_CMD_L1_R1_SERVO2_FWD 216U
+#define RF_TDK_CMD_L1_R1_SERVO2_REV 217U
 #define RF_TDK_CMD_TAG_XOR         0xA5U
 
 /* Bits carried in RF_PayloadManualToAuto_t.flags */
