@@ -234,6 +234,52 @@ static void BNO055_ResetDriftWindow(BNO055_IMU_t *imu)
   imu->still_raw_deg = 0.0f;
 }
 
+/* Shared single-tick jump guard & persistent EKF reference-step resync for both
+ * BNO085 (0x85) and BNO055 (0xA0). Drops transient spikes (>25 deg in <25 ms).
+ * If a shifted frame persists across BNO055_CONSEC_ERR_LIMIT valid-quaternion reads
+ * (e.g. internal 9-DOF North lock alignment), resyncs yaw_prev cleanly without
+ * injecting the step into yaw_total or stalling health backoff. */
+static bool BNO055_AcceptOrResyncYawStep(BNO055_IMU_t *imu, uint32_t now_ms,
+                                         float new_yaw_raw, float *out_delta,
+                                         bool *out_resynced)
+{
+  *out_resynced = false;
+  uint32_t dt_ms = imu->has_prev_sample_ms ? (uint32_t)(now_ms - imu->prev_sample_ms) : 0U;
+  float delta = BNO055_WrapDeltaDeg(new_yaw_raw - imu->yaw_prev);
+  /* Physical ceiling: 1000 deg/s (1.0 deg/ms) with 25 deg minimum floor over dt < 150 ms.
+   * Ensures a single dropped I2C/|q|^2 packet (dt=20..30 ms) never disables spike protection. */
+  float max_step_deg = ((float)dt_ms > BNO055_MAX_TICK_YAW_STEP_DEG)
+                           ? (float)dt_ms
+                           : BNO055_MAX_TICK_YAW_STEP_DEG;
+
+  if (imu->has_prev_sample_ms && (dt_ms < 150U) &&
+      (BNO055_Absf(delta) > max_step_deg))
+  {
+    imu->err_count++;
+    imu->spike_count++;
+    imu->last_spike_deg = delta;
+    if (imu->consec_errs < 255U)
+    {
+      imu->consec_errs++;
+    }
+    if (imu->consec_errs >= BNO055_CONSEC_ERR_LIMIT)
+    {
+      imu->yaw_prev = new_yaw_raw;
+      imu->prev_sample_ms = now_ms;
+      imu->has_prev_sample_ms = true;
+      imu->consec_errs = 0U;
+      imu->last_ok_ms = now_ms;
+      *out_delta = 0.0f;
+      *out_resynced = true;
+      return true;
+    }
+    return false;
+  }
+
+  *out_delta = delta;
+  return true;
+}
+
 static void BNO055_DecodeCalib(BNO055_IMU_t *imu, uint8_t reg_val)
 {
   imu->calib.sys = (uint8_t)((reg_val >> 6U) & 0x03U);
@@ -243,7 +289,7 @@ static void BNO055_DecodeCalib(BNO055_IMU_t *imu, uint8_t reg_val)
 }
 
 #define BNO055_FLASH_CAL_MAGIC      0x424E3035UL /* "BN05" */
-#define BNO055_FLASH_CAL_VERSION    2U           /* v2: 6-DOF IMU Accel+Gyro offsets */
+#define BNO055_FLASH_CAL_VERSION    4U           /* v4: 6-DOF IMU 0x08 / BNO085 GAME_ROT_VEC 0x08 */
 
 typedef struct __attribute__((packed))
 {
@@ -498,7 +544,7 @@ bool BNO055_IMU_InitWithMode(BNO055_IMU_t *imu, I2C_HandleTypeDef *hi2c, bno055_
   uint8_t bno08x_addr = 0U;
   if (BNO08X_Detect(hi2c, &bno08x_addr))
   {
-    if (BNO08X_Init(hi2c, bno08x_addr, 10000U)) /* 100 Hz = 10,000 us */
+    if (BNO08X_Init(hi2c, bno08x_addr, 10000U)) /* 100 Hz = 10,000 us, 6-DOF 0x08 */
     {
       imu->i2c_addr = bno08x_addr;
       imu->chip_id = 0x85U; /* BNO085 indicator */
@@ -510,8 +556,28 @@ bool BNO055_IMU_InitWithMode(BNO055_IMU_t *imu, I2C_HandleTypeDef *hi2c, bno055_
       imu->prev_sample_ms = imu->last_ok_ms;
       imu->has_prev_sample_ms = true;
 
+      /* Check STM32 Flash Sector 11 lock marker: if BNO085 DCD was calibrated & saved,
+       * freeze dynamic Accel/Planar/Mag re-fitting while keeping static gyro ZRO tracking
+       * active in 6-DOF IMU (0x08) mode. */
+      BNO055_FlashCalRecord_t cal_rec;
+      if (BNO055_FlashCalLoad(&cal_rec) && (cal_rec.valid_flags == 0x85U))
+      {
+        (void)BNO08X_SetCalConfig(hi2c, bno08x_addr, false, true, false, false, true);
+        if (imu->op_mode == BNO055_OPERATION_MODE_NDOF)
+        {
+          imu->op_mode = BNO055_OPERATION_MODE_NDOF_FMC_OFF;
+        }
+        imu->has_saved_cal = true;
+        imu->cal_saved_to_flash = true;
+      }
+      else if (imu->op_mode == BNO055_OPERATION_MODE_NDOF_FMC_OFF)
+      {
+        imu->op_mode = BNO055_OPERATION_MODE_NDOF;
+      }
+
       /* Read initial sample to set zero offsets */
       BNO08X_Rotation_t rot = {0};
+      bool got_init_sample = false;
       for (uint8_t retry = 0U; retry < 15U; retry++)
       {
         HAL_Delay(10);
@@ -538,10 +604,17 @@ bool BNO055_IMU_InitWithMode(BNO055_IMU_t *imu, I2C_HandleTypeDef *hi2c, bno055_
           imu->calib.sys = rot.accuracy;
           imu->calib.gyro = rot.accuracy;
           imu->calib.accel = rot.accuracy;
-          imu->calib.mag = 3U;
+          imu->calib.mag = (imu->op_mode == BNO055_OPERATION_MODE_IMU) ? 0U : rot.accuracy;
+          imu->last_ok_ms = HAL_GetTick();
+          imu->prev_sample_ms = imu->last_ok_ms;
           imu->ok_count++;
+          got_init_sample = true;
           break;
         }
+      }
+      if (!got_init_sample)
+      {
+        imu->resync_yaw_prev = true;
       }
       return true;
     }
@@ -638,12 +711,16 @@ bool BNO055_IMU_InitWithMode(BNO055_IMU_t *imu, I2C_HandleTypeDef *hi2c, bno055_
   if (((imu->op_mode == BNO055_OPERATION_MODE_IMU) ||
        (imu->op_mode == BNO055_OPERATION_MODE_NDOF) ||
        (imu->op_mode == BNO055_OPERATION_MODE_NDOF_FMC_OFF)) &&
-      BNO055_FlashCalLoad(&cal_rec))
+      BNO055_FlashCalLoad(&cal_rec) && (cal_rec.valid_flags != 0x85U))
   {
     bno055_setOperationModeConfig();
     bno055_delay(20);
     if (BNO055_WriteCalProfile22(cal_rec.cal_data))
     {
+      if (imu->op_mode == BNO055_OPERATION_MODE_NDOF)
+      {
+        imu->op_mode = BNO055_OPERATION_MODE_NDOF_FMC_OFF;
+      }
       imu->has_saved_cal = true;
       imu->cal_saved_to_flash = true;
       memcpy(imu->saved_cal_data, cal_rec.cal_data, BNO055_FLASH_CAL_DATA_LEN);
@@ -734,12 +811,19 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
       BNO055_RecoverI2C(_bno055_i2c_port);
       if (BNO08X_Init(_bno055_i2c_port, imu->i2c_addr, 10000U))
       {
+        if (imu->has_saved_cal)
+        {
+          (void)BNO08X_SetCalConfig(_bno055_i2c_port, imu->i2c_addr,
+                                    false, true, false, false, true);
+        }
+        now_ms = HAL_GetTick();
         imu->resync_yaw_prev = true;
         imu->healthy = true;
         imu->consec_errs = 0U;
         imu->recoveries++;
         imu->last_ok_ms = now_ms;
         imu->prev_sample_ms = now_ms;
+        imu->has_prev_sample_ms = true;
       }
       else
       {
@@ -751,20 +835,19 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
     BNO08X_Rotation_t rot = {0};
     if (BNO08X_Poll(_bno055_i2c_port, imu->i2c_addr, &rot))
     {
+      bool resynced = false;
       if (!imu->resync_yaw_prev)
       {
-        float dy = BNO055_WrapDeltaDeg(rot.yaw_deg - imu->yaw_prev);
-        uint32_t dt_ms = (uint32_t)(now_ms - imu->prev_sample_ms);
-        if ((dt_ms < 25U) && (fabsf(dy) > 45.0f))
+        float dy = 0.0f;
+        if (!BNO055_AcceptOrResyncYawStep(imu, now_ms, rot.yaw_deg, &dy, &resynced))
         {
-          /* Physically impossible >1800 deg/s spike in <25 ms -> drop corrupted I2C/SHTP sample */
-          imu->err_count++;
           return false;
         }
         imu->yaw_total += dy;
       }
       else
       {
+        resynced = true;
         imu->resync_yaw_prev = false;
       }
       imu->yaw_raw = rot.yaw_deg;
@@ -772,21 +855,25 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
       imu->yaw = imu->yaw_total - imu->yaw_offset;
 
       imu->pitch_raw = rot.pitch_deg;
-      float dp = BNO055_WrapDeltaDeg(imu->pitch_raw - imu->pitch_prev);
-      imu->pitch_total += dp;
+      if (!resynced)
+      {
+        imu->pitch_total += BNO055_WrapDeltaDeg(imu->pitch_raw - imu->pitch_prev);
+      }
       imu->pitch_prev = imu->pitch_raw;
       imu->pitch = imu->pitch_total - imu->pitch_offset;
 
       imu->roll_raw = rot.roll_deg;
-      float dr = BNO055_WrapDeltaDeg(imu->roll_raw - imu->roll_prev);
-      imu->roll_total += dr;
+      if (!resynced)
+      {
+        imu->roll_total += BNO055_WrapDeltaDeg(imu->roll_raw - imu->roll_prev);
+      }
       imu->roll_prev = imu->roll_raw;
       imu->roll = imu->roll_total - imu->roll_offset;
 
       imu->calib.sys = rot.accuracy;
       imu->calib.gyro = rot.accuracy;
       imu->calib.accel = rot.accuracy;
-      imu->calib.mag = rot.accuracy;
+      imu->calib.mag = (imu->op_mode == BNO055_OPERATION_MODE_IMU) ? 0U : rot.accuracy;
 
       imu->ok_count++;
       imu->consec_errs = 0U;
@@ -846,6 +933,7 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
         imu->mode_resets++;
         imu->resync_yaw_prev = true;
       }
+      now_ms = HAL_GetTick();
       BNO055_ResetDriftWindow(imu);
       imu->healthy = true;
       imu->consec_errs = 0U;
@@ -893,6 +981,7 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
     imu->calib_div = 0U;
     if (BNO055_CheckAndRestoreMode(imu, &mode_was_reset) && mode_was_reset)
     {
+      now_ms = HAL_GetTick();
       imu->consec_errs = 0U;
       imu->healthy = true;
       imu->last_ok_ms = now_ms;
@@ -950,23 +1039,10 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
   }
   else
   {
-    float raw_delta = BNO055_WrapDeltaDeg(yr - imu->yaw_prev);
-    if ((dt_ms < BNO055_SPIKE_DT_MS) &&
-        (BNO055_Absf(raw_delta) > BNO055_MAX_TICK_YAW_STEP_DEG))
+    float raw_delta = 0.0f;
+    bool resynced = false;
+    if (!BNO055_AcceptOrResyncYawStep(imu, now_ms, yr, &raw_delta, &resynced))
     {
-      /* Physically impossible single-tick jump (>25 deg in <25 ms): reject corrupted sample */
-      imu->err_count++;
-      imu->spike_count++;
-      imu->last_spike_deg = raw_delta;
-      if (imu->consec_errs < 255U)
-      {
-        imu->consec_errs++;
-      }
-      if (imu->consec_errs >= BNO055_CONSEC_ERR_LIMIT)
-      {
-        imu->healthy = false;
-        imu->next_recover_ms = now_ms + BNO055_RECOVER_BACKOFF_MS;
-      }
       return false;
     }
 
@@ -984,15 +1060,18 @@ bool BNO055_IMU_Update(BNO055_IMU_t *imu)
     imu->yaw_prev = yr;
 
     float bias_comp = 0.0f;
-    if (imu->software_drift_comp && (dt_ms > 0U) && (dt_ms <= 250U))
+    if (imu->software_drift_comp && !resynced && (dt_ms > 0U) && (dt_ms <= 250U))
     {
       bias_comp = imu->yaw_bias_dps * ((float)dt_ms * 0.001f);
     }
     imu->yaw_total += (raw_delta - bias_comp);
 
-    imu->roll_total += BNO055_WrapDeltaDeg(rr - imu->roll_prev);
+    if (!resynced)
+    {
+      imu->roll_total += BNO055_WrapDeltaDeg(rr - imu->roll_prev);
+      imu->pitch_total += BNO055_WrapDeltaDeg(pr - imu->pitch_prev);
+    }
     imu->roll_prev = rr;
-    imu->pitch_total += BNO055_WrapDeltaDeg(pr - imu->pitch_prev);
     imu->pitch_prev = pr;
 
     /* Windowed adaptive ZRO drift estimator (6-DOF IMU mode only, when software_drift_comp enabled —
@@ -1088,16 +1167,35 @@ bool BNO055_IMU_HasFlashCal(void)
 
 bool BNO055_IMU_EnterAutoCalNDOF(BNO055_IMU_t *imu)
 {
-  if ((imu == NULL) || !imu->connected || (imu->chip_id == 0x85U) || (_bno055_i2c_port == NULL))
+  if ((imu == NULL) || !imu->connected || (_bno055_i2c_port == NULL))
   {
     return false;
+  }
+
+  bool mag_en = (BNO055_DEFAULT_FUSION_MODE != BNO055_OPERATION_MODE_IMU);
+
+  if (imu->chip_id == 0x85U)
+  {
+    if (!BNO08X_SetCalConfig(_bno055_i2c_port, imu->i2c_addr,
+                             true, true, mag_en, true, true))
+    {
+      return false;
+    }
+    imu->op_mode = BNO055_DEFAULT_FUSION_MODE;
+    imu->has_saved_cal = false;
+    imu->cal_saved_to_flash = false;
+    imu->resync_yaw_prev = true;
+    BNO055_ResetDriftWindow(imu);
+    imu->prev_sample_ms = HAL_GetTick();
+    imu->has_prev_sample_ms = true;
+    return true;
   }
 
   _bno055_i2c_addr = imu->i2c_addr;
 
   bno055_setOperationModeConfig();
   bno055_delay(20);
-  imu->op_mode = BNO055_OPERATION_MODE_NDOF;
+  imu->op_mode = BNO055_DEFAULT_FUSION_MODE;
   imu->cal_saved_to_flash = false;
   bno055_setOperationMode(imu->op_mode);
   bno055_delay(30);
@@ -1110,9 +1208,39 @@ bool BNO055_IMU_EnterAutoCalNDOF(BNO055_IMU_t *imu)
 
 bool BNO055_IMU_SaveCalToFlash(BNO055_IMU_t *imu)
 {
-  if ((imu == NULL) || !imu->connected || (imu->chip_id == 0x85U) || (_bno055_i2c_port == NULL))
+  if ((imu == NULL) || !imu->connected || (_bno055_i2c_port == NULL))
   {
     return false;
+  }
+
+  if (imu->chip_id == 0x85U)
+  {
+    if (!BNO08X_SaveCalibration(_bno055_i2c_port, imu->i2c_addr))
+    {
+      return false;
+    }
+    /* Freeze dynamic Accel/Planar/Mag re-fitting after persisting DCD,
+     * while keeping 6-DOF IMU (0x08) and On-Table gyro ZRO tracking active. */
+    (void)BNO08X_SetCalConfig(_bno055_i2c_port, imu->i2c_addr,
+                              false, true, false, false, true);
+    BNO055_FlashCalRecord_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.valid_flags = 0x85U;
+    if (!BNO055_FlashCalSave(&rec))
+    {
+      return false;
+    }
+    if (imu->op_mode == BNO055_OPERATION_MODE_NDOF)
+    {
+      imu->op_mode = BNO055_OPERATION_MODE_NDOF_FMC_OFF;
+    }
+    imu->has_saved_cal = true;
+    imu->cal_saved_to_flash = true;
+    imu->resync_yaw_prev = true;
+    BNO055_ResetDriftWindow(imu);
+    imu->prev_sample_ms = HAL_GetTick();
+    imu->has_prev_sample_ms = true;
+    return true;
   }
 
   _bno055_i2c_addr = imu->i2c_addr;
@@ -1163,8 +1291,23 @@ bool BNO055_IMU_EraseFlashCal(BNO055_IMU_t *imu)
     imu->cal_saved_to_flash = false;
     memset(imu->saved_cal_data, 0, sizeof(imu->saved_cal_data));
 
-    if (erased && imu->connected && (imu->chip_id != 0x85U) && (_bno055_i2c_port != NULL))
+    if (erased && imu->connected && (_bno055_i2c_port != NULL))
     {
+      if (imu->chip_id == 0x85U)
+      {
+        bool ok = BNO08X_ClearCalibration(_bno055_i2c_port, imu->i2c_addr, 10000U);
+        imu->op_mode = BNO055_DEFAULT_FUSION_MODE;
+        imu->calib.mag = 0U;
+        imu->calib.sys = 0U;
+        imu->calib.gyro = 0U;
+        imu->calib.accel = 0U;
+        imu->resync_yaw_prev = true;
+        BNO055_ResetDriftWindow(imu);
+        imu->prev_sample_ms = HAL_GetTick();
+        imu->has_prev_sample_ms = true;
+        return ok;
+      }
+
       _bno055_i2c_addr = imu->i2c_addr;
       /* Soft-reset BNO055 so internal BSX filter drops old offsets cleanly */
       bno055_setPage(0U);
