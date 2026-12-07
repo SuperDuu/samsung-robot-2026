@@ -67,6 +67,37 @@ bool BNO08X_Detect(I2C_HandleTypeDef *hi2c, uint8_t *found_addr) {
   return false;
 }
 
+bool BNO08X_SetCalConfig(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
+                         bool accel_en, bool gyro_en, bool mag_en,
+                         bool planar_en, bool on_table_en) {
+  if (hi2c == NULL) {
+    return false;
+  }
+
+  uint8_t cal_cmd[16] = {0};
+  cal_cmd[0] = 16U;
+  cal_cmd[1] = 0U;
+  cal_cmd[2] = BNO08X_CHANNEL_CONTROL;
+  cal_cmd[3] = s_bno08x_tx_seq++;
+  cal_cmd[4] = BNO08X_CMD_REQUEST;          /* 0xF2 */
+  cal_cmd[5] = s_bno08x_cmd_seq++;
+  cal_cmd[6] = BNO08X_SH2_CMD_ME_CALIBRATE; /* 0x07 */
+  cal_cmd[7] = accel_en ? 1U : 0U;          /* P0: 3D Accel cal enable */
+  cal_cmd[8] = gyro_en ? 1U : 0U;           /* P1: Gyro cal enable */
+  cal_cmd[9] = mag_en ? 1U : 0U;            /* P2: Mag cal enable */
+  cal_cmd[10] = 0U;                         /* P3: Subcommand 0x00 Configure ME Cal */
+  cal_cmd[11] = planar_en ? 1U : 0U;        /* P4: Planar Accel cal (ground robots) */
+  cal_cmd[12] = on_table_en ? 1U : 0U;      /* P5: On-Table static gyro cal */
+
+  if (HAL_I2C_Master_Transmit(hi2c, (uint16_t)(addr_7bit << 1U), cal_cmd, 16U,
+                              BNO08X_I2C_TIMEOUT_MS) != HAL_OK) {
+    return false;
+  }
+
+  HAL_Delay(10);
+  return true;
+}
+
 bool BNO08X_Init(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
                  uint32_t report_interval_us) {
   if (hi2c == NULL) {
@@ -87,8 +118,8 @@ bool BNO08X_Init(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
     HAL_Delay(5);
   }
 
-  /* 1. Build Set Feature Command packet for 6-DOF Game Rotation Vector
-   * (Report ID 0x08): Accel + Gyro only, immune to motor/steel magnetic distortion. */
+  /* 1. Build Set Feature Command packet for 6-DOF Game Rotation Vector (Report ID 0x08):
+   *    Accel + Gyro only (no magnetometer fusion -> immune to servo/motor magnetic distortion). */
   uint8_t cmd[21] = {0};
   cmd[0] = 21U;                    /* Packet length LSB */
   cmd[1] = 0U;                     /* Packet length MSB */
@@ -96,10 +127,10 @@ bool BNO08X_Init(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
   cmd[3] = s_bno08x_tx_seq++;      /* Sequence */
 
   cmd[4] = BNO08X_CMD_SET_FEATURE;    /* Command 0xFD */
-  cmd[5] = BNO08X_REPORT_GAME_ROT_VEC; /* Feature Report ID 0x08 (6-DOF) */
+  cmd[5] = BNO08X_REPORT_GAME_ROT_VEC;/* Feature Report ID 0x08 (6-DOF) */
   cmd[6] = 0U;                        /* Flags */
-  cmd[7] = 0U;                        /* Change sensitivity LSB */
-  cmd[8] = 0U;                        /* Change sensitivity MSB */
+  cmd[7] = 0U;                      /* Change sensitivity LSB */
+  cmd[8] = 0U;                      /* Change sensitivity MSB */
   cmd[9] = (uint8_t)(report_interval_us & 0xFFU);
   cmd[10] = (uint8_t)((report_interval_us >> 8U) & 0xFFU);
   cmd[11] = (uint8_t)((report_interval_us >> 16U) & 0xFFU);
@@ -120,23 +151,8 @@ bool BNO08X_Init(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
 
   HAL_Delay(10);
 
-  /* 2. Enable background dynamic calibration for Accel + Gyro + Mag (9-DOF) */
-  uint8_t cal_cmd[16] = {0};
-  cal_cmd[0] = 16U;
-  cal_cmd[1] = 0U;
-  cal_cmd[2] = BNO08X_CHANNEL_CONTROL;
-  cal_cmd[3] = s_bno08x_tx_seq++;
-  cal_cmd[4] = BNO08X_CMD_REQUEST; /* 0xF2 */
-  cal_cmd[5] = s_bno08x_cmd_seq++;
-  cal_cmd[6] = BNO08X_SH2_CMD_ME_CALIBRATE; /* 0x07 */
-  cal_cmd[7] = 1U;                          /* Accel cal enable */
-  cal_cmd[8] = 1U;                          /* Gyro cal enable */
-  cal_cmd[9] = 0U;                          /* Mag cal DISABLED (6-DOF immune to motor EMI) */
-  cal_cmd[10] = 0U; /* Subcommand: Configure ME Calibration */
-  (void)HAL_I2C_Master_Transmit(hi2c, (uint16_t)(addr_7bit << 1U), cal_cmd, 16U,
-                                BNO08X_I2C_TIMEOUT_MS);
-
-  HAL_Delay(10);
+  /* 2. Enable dynamic calibration for Accel + Gyro + Planar + On-Table (Mag DISABLED) */
+  (void)BNO08X_SetCalConfig(hi2c, addr_7bit, true, true, false, true, true);
   return true;
 }
 
@@ -296,9 +312,9 @@ bool BNO08X_ClearCalibration(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
     return false;
   }
 
-  /* Wait for BNO080/085 internal Flash DCD erase + Cortex-M0 reboot (~450 ms),
-   * confirm the chip responds again, then re-enable 6-DOF Game RV (0x08) */
-  HAL_Delay(450);
+  /* Wait for BNO080/085 internal Flash DCD erase + Cortex-M0 reboot (~500 ms),
+   * confirm the chip responds again, then re-enable 6-DOF Game Rotation Vector (0x08) */
+  HAL_Delay(500);
   uint8_t detected_addr = addr_7bit;
   (void)BNO08X_Detect(hi2c, &detected_addr);
   return BNO08X_Init(hi2c, addr_7bit, report_interval_us);
