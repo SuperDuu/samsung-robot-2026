@@ -151,9 +151,10 @@ volatile uint32_t g_imu_cal_cleared_cnt =
     0U; /* Increments on successful Clear DCD & Reset */
 static float g_yaw_offset_deg = 0.0f;
 static uint8_t g_prev_select_btn = 0U;
-static uint8_t g_prev_l3_btn = 0U;
 static uint8_t g_prev_r1_btn = 0U;
 static bool g_clamp_opened = false;
+static Servo_ClampLiftSeq_t s_clamp_lift_seq = {0};
+static Servo_R1ReleaseAuto_t s_r1_auto_seq = {0};
 static bool g_estop_latched = false;
 static bool g_clear_faults_pending = false;
 static uint32_t g_last_imu_tick_ms = 0U;
@@ -206,6 +207,7 @@ void MainSamsungRB_SetEstop(bool estop) {
   g_estop_latched = estop;
   if (estop) {
     Drive_OmniReset(&g_omni_ctrl.slew);
+    Servo_ClampLiftCancel(&s_clamp_lift_seq);
     Servo_StopAll360();
   }
 }
@@ -340,12 +342,16 @@ int main(void) {
     Error_Handler();
   }
   /* Actuator channel configuration:
-   *  - SERVO_360_CH1 (CH4 / TIM12_CH2 / PB15 / J36): Continuous 360 #1 (Right Stick UP/DOWN)
-   *  - SERVO_360_CH2 (CH5 / TIM4_CH3  / PB8  / J37): Continuous 360 #2 (Right Stick LEFT/RIGHT)
-   *  - SERVO_CLAMP_CH (CH6 / TIM4_CH4 / PB9  / J38): Positional 180 Clamp (R1 toggle 15 <-> 0 deg)
+   *  - SERVO_360_CH1 (CH4 / TIM12_CH2 / PB15 / J36): Continuous 360 #1 (Right
+   * Stick UP/DOWN)
+   *  - SERVO_360_CH2 (CH5 / TIM4_CH3  / PB8  / J37): Continuous 360 #2 (Right
+   * Stick LEFT/RIGHT)
+   *  - SERVO_CLAMP_CH (CH6 / TIM4_CH4 / PB9  / J38): Positional 180 Clamp (R1
+   * toggle 15 <-> 0 deg)
    *  - CH1/CH2/CH3: Additional 180/270 ports available
    */
-  (void)Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false);
+  (void)Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US,
+                        false);
   (void)Servo_Config180(SERVO_CH_1, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false);
   (void)Servo_Config180(SERVO_CH_2, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false);
   (void)Servo_Config270(SERVO_CH_3, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false);
@@ -356,7 +362,9 @@ int main(void) {
                         SERVO_360_DEFAULT_HALF_SPAN_US,
                         SERVO_DEFAULT_DEADBAND_PCT, false);
 
-  /* Initial clamp state: 0 deg (closed per user spec) */
+  /* Initial clamp state: 0 deg (released/mở kẹp per user spec) */
+  Servo_ClampLiftInit(&s_clamp_lift_seq);
+  Servo_R1ReleaseAutoInit(&s_r1_auto_seq);
   (void)Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_CLOSE_DEG);
   (void)Servo_SetAngle180(SERVO_CH_1, SERVO_CLAMP_DEFAULT_CLOSE_DEG);
   (void)Servo_SetAngle180(SERVO_CH_2, SERVO_CLAMP_DEFAULT_CLOSE_DEG);
@@ -404,8 +412,9 @@ int main(void) {
   }
 
   /* Wait for IMU POR (BNO080/085 up to 500ms, BNO055 up to 1200ms) and
-   * initialize in 6-DOF Accel+Gyro mode (BNO08x Game Rotation Vector 0x08 /
-   * BNO055 IMU 0x08), immune to motor/steel magnetic interference */
+   * initialize in 6-DOF Gyro+Accel mode (BNO08x Game Rotation Vector 0x08 /
+   * BNO055 IMU 0x08, magnetometer disabled to prevent horizontal servo &
+   * motor magnetic drift) */
   BNO055_IMU_Init(&g_imu, &hi2c3);
   if (g_imu.connected) {
     /* Verified from PS2_STM32.c (vx=+RIGHT, vy=-FWD) + BNO085 CCW+ yaw:
@@ -413,7 +422,8 @@ int main(void) {
      * quadrants; L1/R1 rotation buttons invert for CCW+ BNO085 so L1=Left,
      * R1=Right. */
     g_omni_ctrl.field_centric_invert = false;
-    g_omni_ctrl.rot_btn_invert = true; /* Both BNO085 and BNO055 Quaternion yield CCW+ yaw */
+    g_omni_ctrl.rot_btn_invert =
+        true; /* Both BNO085 and BNO055 Quaternion yield CCW+ yaw */
   }
   g_last_imu_tick_ms = HAL_GetTick();
   g_last_auto_tx_ms = g_last_imu_tick_ms;
@@ -438,16 +448,14 @@ int main(void) {
       if (RF_HC12_DecodeTdkCmd(&rx_frame, &g_tdk_cmd)) {
         forward_now = true; /* Reply inside post-tdk ~15 ms quiet slot before
                                tdk's next frame */
-        (void)forward_now;
       }
     }
 
     g_tdk_link_ok =
         RF_HC12_IsLinkAlive(&g_rf, now_ms, RF_HC12_DEFAULT_TIMEOUT_MS);
     bool cmd_tag_ok =
-        g_tdk_link_ok &&
-        (g_tdk_cmd.ps2_btn[0] ==
-         (uint8_t)(g_tdk_cmd.ps2_btn[1] ^ DRIVE_CMD_TAG_XOR));
+        g_tdk_link_ok && (g_tdk_cmd.ps2_btn[0] ==
+                          (uint8_t)(g_tdk_cmd.ps2_btn[1] ^ DRIVE_CMD_TAG_XOR));
     uint8_t btn_cmd = cmd_tag_ok ? g_tdk_cmd.ps2_btn[1] : DRIVE_CMD_NONE;
     bool ps2_valid =
         g_tdk_link_ok && ((g_tdk_cmd.ext_sw & RF_TDK_PS2_VALID_BIT) != 0U);
@@ -482,32 +490,44 @@ int main(void) {
 
     /* Non-blocking IMU calibration visual feedback on onboard L1..L11 LED bar:
      *   0 = normal limit-switch display (CD4067_UpdateLeds)
-     *   1 = CALIBRATING: blink all 11 LEDs at 400 ms period (200 ms ON / 200 ms
-     * OFF) until BNO085 reaches calib.mag >= 2 (auto-saves Flash -> chasing
-     * LEDs) 2 = CALIB SUCCESS / SAVED: chasing LED bar L1 -> L11 (2 passes, 60
-     * ms/LED) */
+     *   1 = CALIBRATING: blink all 11 LEDs at 400 ms (waiting for spin /
+     * auto-spin) 2 = CALIB SUCCESS / SAVED: chasing LED bar L1 -> L11 (2
+     * passes, 75 ms/LED) */
     static uint8_t s_imu_cal_led_state = 0U;
     static uint32_t s_imu_cal_led_start_ms = 0U;
-    static uint32_t s_imu_cal_ok_since_ms = 0U;
 
-    /* BNO055 one-button in-place auto-calibration + Flash Sector 11 persistence:
-     *   0 = idle (Flash auto-loaded at boot -> NDOF_FMC_OFF; passive save if empty)
-     *   1 = Phase 1: gentle in-place spin (~40 RPM) >=360 deg until mag>=2..3
-     *   2 = Phase 2: stationary brake hold until gyro==3 settled
-     *   3 = Phase 3: write 22B offsets to Flash Sector 11 + lock NDOF_FMC_OFF (0x0B)
-     *   4 = Phase 4: closed-loop PD rotate back to 0.0 deg square on field */
+    /* Unified 9-DOF one-button in-place auto-calibration + Flash/DCD
+     * persistence: 0 = idle (Flash auto-loaded at boot -> NDOF_FMC_OFF / DCD
+     * locked) 1 = Phase 1: spin smoothly in place (~50 RPM) >= 1.5..2 turns to
+     * calibrate Mag 2 = Phase 2: stationary brake hold until Gyro ZRO /
+     * On-Table settled 3 = Phase 3: save Flash/DCD + freeze dynamic Mag FMC
+     * (M:0x0B) 4 = Phase 4: closed-loop PD rotate back to 0.0 deg square on
+     * field */
     static uint8_t s_auto_cal_phase = 0U;
     static uint32_t s_auto_cal_phase_ms = 0U;
     static uint32_t s_auto_cal_settle_ms = 0U;
     static uint32_t s_auto_cal_grace_until_ms = 0U;
     static uint32_t s_bno055_idle_cal_ok_ms = 0U;
 
-    /* PS2 L3 zeros field heading; Select clears PidBoard faults; R1 toggles clamp
-     * via pure uint8_t exact equality + 2-frame RF confirmation (immune to L1 EMI) */
+    /* PS2 Select clears PidBoard faults; R1 toggles clamp via pure uint8_t
+     * exact equality + 2-frame RF confirmation; L1+R1 locks out R1 until
+     * release. */
     static uint8_t s_r1_confirm_cnt = 0U;
+    static bool s_r1_lockout = false;
+    bool r1_trigger_auto = false;
     if (ps2_valid) {
+      if ((btn_cmd == DRIVE_CMD_L1_R1_SLOW) ||
+          (btn_cmd == DRIVE_CMD_L1_R1_SERVO1_FWD) ||
+          (btn_cmd == DRIVE_CMD_L1_R1_SERVO1_REV) ||
+          (btn_cmd == DRIVE_CMD_L1_R1_SERVO2_FWD) ||
+          (btn_cmd == DRIVE_CMD_L1_R1_SERVO2_REV)) {
+        s_r1_lockout = true;
+        s_r1_confirm_cnt = 0U;
+      } else if (btn_cmd != DRIVE_CMD_R1_CLAMP) {
+        s_r1_lockout = false;
+      }
       if (forward_now) {
-        if (btn_cmd == DRIVE_CMD_R1_CLAMP) {
+        if (!s_r1_lockout && (btn_cmd == DRIVE_CMD_R1_CLAMP)) {
           if (s_r1_confirm_cnt < 255U) {
             s_r1_confirm_cnt++;
           }
@@ -516,37 +536,49 @@ int main(void) {
         }
       }
 
-      uint8_t l3_now = (btn_cmd == DRIVE_CMD_L3) ? 1U : 0U;
       uint8_t select_now = (btn_cmd == DRIVE_CMD_SELECT) ? 1U : 0U;
       uint8_t r1_now = (s_r1_confirm_cnt >= 2U) ? 1U : 0U;
       Drive_OmniCtrlSetBlueSide(&g_omni_ctrl,
                                 (g_tdk_cmd.ext_sw & RF_TDK_EXT_SW_BIT) == 0U);
-      if ((l3_now != 0U) && (g_prev_l3_btn == 0U) && g_imu.connected) {
-        BNO055_IMU_ZeroYaw(&g_imu);
-        g_yaw_offset_deg = 0.0f;
-        Drive_OmniCtrlZeroHeading(&g_omni_ctrl);
-      }
       if ((select_now != 0U) && (g_prev_select_btn == 0U)) {
         MainSamsungRB_ClearWheelFaults();
       }
+      bool r1_to_open_edge = false;
       if ((r1_now != 0U) && (g_prev_r1_btn == 0U)) {
-        /* R1 toggle: initial 0 deg (closed), 1st press opens to 35 deg, 2nd press closes to 0 deg */
+        /* R1 toggle: initial 0 deg (released/mở kẹp), 1st press 35 deg
+         * (clamped/kẹp hộp -> wait 200ms + lift up 100ms), 2nd press 0 deg
+         * (released/mở kẹp -> open immediately; if held >1s also triggers
+         * R2 START). */
+        bool was_clamped = g_clamp_opened;
         g_clamp_opened = !g_clamp_opened;
+        r1_to_open_edge = was_clamped;
         float clamp_angle = g_clamp_opened ? SERVO_CLAMP_DEFAULT_OPEN_DEG
                                            : SERVO_CLAMP_DEFAULT_CLOSE_DEG;
         (void)Servo_SetAngle180(SERVO_CLAMP_CH, clamp_angle);
         (void)Servo_SetAngle180(SERVO_CH_1, clamp_angle);
         (void)Servo_SetAngle180(SERVO_CH_2, clamp_angle);
+        if (g_clamp_opened) {
+          Servo_ClampLiftTriggerClose(&s_clamp_lift_seq, now_ms);
+        } else {
+          Servo_ClampLiftCancel(&s_clamp_lift_seq);
+        }
         g_debug.clamp.closed = g_clamp_opened ? 0U : 1U;
         g_debug.clamp.angle_deg = clamp_angle;
       }
-      g_prev_l3_btn = l3_now;
+      if (g_estop_latched) {
+        Servo_R1ReleaseAutoReset(&s_r1_auto_seq);
+      } else {
+        r1_trigger_auto = Servo_R1ReleaseAutoStep(
+            &s_r1_auto_seq, (r1_now != 0U), r1_to_open_edge, now_ms);
+      }
       g_prev_select_btn = select_now;
       g_prev_r1_btn = r1_now;
 
       /* IMU Flash calibration buttons (exact uint8_t command codes):
-       *  - Hold SELECT (140) >= 1.0s -> BNO085: Save DCD | BNO055: Auto-spin cal & return square
-       *  - Hold START  (146) >= 2.0s -> Clear saved calibration Flash & recalibrate */
+       *  - Hold SELECT (140) >= 1.0s -> 6-DOF stationary Gyro ZRO lock &
+       * Flash/DCD save (no spin needed!)
+       *  - Hold START  (146) >= 2.0s -> Clear saved calibration Flash/DCD &
+       * restart 6-DOF calibration */
       static uint32_t s_sel_hold_start_ms = 0U;
       static bool s_sel_hold_fired = false;
       bool sel_only = (btn_cmd == DRIVE_CMD_SELECT);
@@ -556,16 +588,16 @@ int main(void) {
         } else if (!s_sel_hold_fired &&
                    ((uint32_t)(now_ms - s_sel_hold_start_ms) >= 1000U)) {
           s_sel_hold_fired = true;
-          if (g_imu.chip_id == 0x85U) {
-            g_imu_save_cal = 1U;
-          } else if (g_imu.connected && !g_estop_latched &&
-                     omni_wheels_stopped && (s_auto_cal_phase == 0U)) {
+          if (g_imu.connected && !g_estop_latched && omni_wheels_stopped &&
+              (s_auto_cal_phase == 0U)) {
+            (void)BNO055_IMU_EnterAutoCalNDOF(&g_imu);
             BNO055_IMU_ZeroYaw(&g_imu);
             g_yaw_offset_deg = 0.0f;
             Drive_OmniCtrlZeroHeading(&g_omni_ctrl);
             now_ms = HAL_GetTick();
-            /* In 6-DOF IMU mode (0x08), no spin is needed: go directly to stationary
-             * Gyro ZRO settle (Phase 2) -> Flash save (Phase 3), staying 0.0 deg square! */
+            /* In 6-DOF (IMU 0x08 / GAME_ROT_VEC 0x08), Magnetometer is off so
+             * skip 720-deg spin (Phase 1) and go straight to Phase 2 stationary
+             * ZRO settle. */
             s_auto_cal_phase =
                 (g_imu.op_mode == BNO055_OPERATION_MODE_IMU) ? 2U : 1U;
             s_auto_cal_phase_ms = now_ms;
@@ -597,23 +629,25 @@ int main(void) {
       }
     } else {
       s_r1_confirm_cnt = 0U;
-      g_prev_l3_btn = 0U;
+      s_r1_lockout = false;
+      Servo_R1ReleaseAutoReset(&s_r1_auto_seq);
       g_prev_select_btn = 0U;
       g_prev_r1_btn = 0U;
     }
 
     /* Safety abort for BNO055 auto-calibration: any joystick deflection,
-     * non-SELECT button, E-STOP, IMU fault, or RF link drop returns to manual */
+     * non-SELECT button, E-STOP, IMU fault, or RF link drop returns to manual
+     */
     if (s_auto_cal_phase != 0U) {
       bool joy_moved =
           (g_tdk_cmd.joy_sum[0] >= 240U) || (g_tdk_cmd.joy_sum[0] < 80U) ||
           (g_tdk_cmd.joy_sum[0] > 120U) || (g_tdk_cmd.joy_sum[1] < 80U) ||
           (g_tdk_cmd.joy_sum[1] > 120U);
-      bool other_btn =
-          ps2_valid && (btn_cmd != DRIVE_CMD_NONE) && (btn_cmd != DRIVE_CMD_SELECT);
+      bool other_btn = ps2_valid && (btn_cmd != DRIVE_CMD_NONE) &&
+                       (btn_cmd != DRIVE_CMD_SELECT);
       bool grace_over = ((int32_t)(now_ms - s_auto_cal_grace_until_ms) >= 0);
-      if (g_estop_latched || !g_imu.connected || !g_imu.healthy ||
-          joy_moved || other_btn || (grace_over && !ps2_valid)) {
+      if (g_estop_latched || !g_imu.connected || !g_imu.healthy || joy_moved ||
+          other_btn || (grace_over && !ps2_valid)) {
         s_auto_cal_phase = 0U;
         s_auto_cal_settle_ms = 0U;
         s_imu_cal_led_state = 0U;
@@ -621,14 +655,14 @@ int main(void) {
       }
     }
 
-    /* Passive zero-button auto-save: once Flash is empty and robot sits
-     * stationary >= 1.5s with Gyro==3 (and Mag==3 if in NDOF), save 22B offsets
-     * to Flash Sector 11 automatically for all future boots. */
+    /* Passive zero-button auto-save: once Flash is empty and robot has truly
+     * reached Mag==3 & Gyro==3 (e.g. after manual spin) and sits stationary
+     * >= 1.5s, persist Flash/DCD & lock Mag FMC for all future boots. */
     bool passive_cal_ok =
         (g_imu.op_mode == BNO055_OPERATION_MODE_IMU)
             ? (g_imu.calib.gyro >= 3U)
             : ((g_imu.calib.gyro >= 3U) && (g_imu.calib.mag >= 3U));
-    if ((s_auto_cal_phase == 0U) && g_imu.connected && (g_imu.chip_id != 0x85U) &&
+    if ((s_auto_cal_phase == 0U) && g_imu.connected &&
         !g_imu.cal_saved_to_flash && omni_wheels_stopped && !g_estop_latched &&
         passive_cal_ok) {
       if (s_bno055_idle_cal_ok_ms == 0U) {
@@ -641,20 +675,9 @@ int main(void) {
       s_bno055_idle_cal_ok_ms = 0U;
     }
 
-    /* Execute pending IMU Flash Save / Clear (BNO08x DCD or BNO055 Sector 11) */
-    if ((g_imu_save_cal != 0U) && g_imu.connected && (g_imu.chip_id == 0x85U)) {
-      g_imu_save_cal = 0U;
-      if (BNO08X_SaveCalibration(&hi2c3, g_imu.i2c_addr)) {
-        g_imu_cal_saved_cnt++;
-        BNO055_IMU_ZeroYaw(&g_imu);
-        g_yaw_offset_deg = 0.0f;
-        Drive_OmniCtrlZeroHeading(&g_omni_ctrl);
-        now_ms = HAL_GetTick();   /* Refresh after blocking HAL_Delay(20) */
-        s_imu_cal_led_state = 2U; /* Trigger chasing LEDs L1..L11 */
-        s_imu_cal_led_start_ms = now_ms;
-      }
-    } else if ((g_imu_save_cal != 0U) && g_imu.connected &&
-               (g_imu.chip_id != 0x85U) && omni_wheels_stopped) {
+    /* Execute pending IMU Flash Save / Clear uniformly for both BNO085 & BNO055
+     */
+    if ((g_imu_save_cal != 0U) && g_imu.connected && omni_wheels_stopped) {
       g_imu_save_cal = 0U;
       RS485_MultiCmd_t brake_cmd = {0};
       brake_cmd.num_wheels = DRIVE_OMNI_WHEEL_COUNT;
@@ -665,33 +688,14 @@ int main(void) {
       Servo_StopAll360();
       if (BNO055_IMU_SaveCalToFlash(&g_imu)) {
         g_imu_cal_saved_cnt++;
-        s_imu_cal_led_state = 2U; /* Chasing L1..L11 LEDs confirm Flash save */
+        s_imu_cal_led_state = 2U; /* Chasing L1..L11 LEDs confirm save & lock */
         s_imu_cal_led_start_ms = HAL_GetTick();
       }
       now_ms = HAL_GetTick();
       g_last_rs485_tx_ms = now_ms;
       s_auto_cal_grace_until_ms = now_ms + 400U;
     }
-    if ((g_imu_clear_cal != 0U) && g_imu.connected &&
-        (g_imu.chip_id == 0x85U)) {
-      g_imu_clear_cal = 0U;
-      if (BNO08X_ClearCalibration(&hi2c3, g_imu.i2c_addr, 10000U)) {
-        g_imu_cal_cleared_cnt++;
-        g_imu.resync_yaw_prev = true;
-        g_imu.calib.mag = 0U;
-        BNO055_IMU_ZeroYaw(&g_imu);
-        g_yaw_offset_deg = 0.0f;
-        g_omni_ctrl.field_centric = true;
-        g_omni_ctrl.heading_hold = true;
-        Drive_OmniCtrlZeroHeading(&g_omni_ctrl);
-        now_ms = HAL_GetTick(); /* Refresh after blocking reboot HAL_Delay */
-        s_imu_cal_led_state =
-            1U; /* Blink all 11 LEDs at 400 ms while calibrating */
-        s_imu_cal_led_start_ms = now_ms;
-        s_imu_cal_ok_since_ms = 0U;
-      }
-    } else if ((g_imu_clear_cal != 0U) && g_imu.connected &&
-               (g_imu.chip_id != 0x85U) && omni_wheels_stopped) {
+    if ((g_imu_clear_cal != 0U) && g_imu.connected && omni_wheels_stopped) {
       g_imu_clear_cal = 0U;
       s_auto_cal_phase = 0U;
       RS485_MultiCmd_t brake_cmd = {0};
@@ -705,10 +709,12 @@ int main(void) {
         g_imu_cal_cleared_cnt++;
         BNO055_IMU_ZeroYaw(&g_imu);
         g_yaw_offset_deg = 0.0f;
+        g_omni_ctrl.field_centric = true;
+        g_omni_ctrl.heading_hold = true;
         Drive_OmniCtrlZeroHeading(&g_omni_ctrl);
-        s_imu_cal_led_state = 1U;
+        s_imu_cal_led_state = 1U; /* Blink L1..L11 waiting for SELECT stationary
+                                     ZRO cal or auto-save */
         s_imu_cal_led_start_ms = HAL_GetTick();
-        s_imu_cal_ok_since_ms = 0U;
       }
       now_ms = HAL_GetTick();
       g_last_rs485_tx_ms = now_ms;
@@ -722,22 +728,6 @@ int main(void) {
       bool blink_on =
           (((elapsed_ms / 200U) & 1U) == 0U); /* 400 ms full blink period */
       CD4067_SetAllLineLeds(blink_on);
-
-      /* 6-DOF Game Rotation Vector (0x08) on BNO085 only */
-      if (g_imu.chip_id == 0x85U) {
-        bool cal_ready = g_imu.connected &&
-                         (((elapsed_ms >= 2000U) && (g_imu.calib.gyro >= 2U)) ||
-                          (elapsed_ms >= 4500U));
-        if (cal_ready) {
-          if (s_imu_cal_ok_since_ms == 0U) {
-            s_imu_cal_ok_since_ms = now_ms;
-          } else if ((uint32_t)(now_ms - s_imu_cal_ok_since_ms) >= 300U) {
-            g_imu_save_cal = 1U;
-          }
-        } else {
-          s_imu_cal_ok_since_ms = 0U;
-        }
-      }
     } else if (s_imu_cal_led_state == 2U) {
       int32_t dt_signed = (int32_t)(now_ms - s_imu_cal_led_start_ms);
       uint32_t elapsed_ms = (dt_signed > 0) ? (uint32_t)dt_signed : 0U;
@@ -798,6 +788,34 @@ int main(void) {
         (g_debug.servo.speed_pct != 0) ? (float)g_debug.servo.speed_pct : 70.0f;
 
     uint8_t servo_cmd = !g_estop_latched ? btn_cmd : DRIVE_CMD_NONE;
+    if (g_estop_latched) {
+      Servo_ClampLiftCancel(&s_clamp_lift_seq);
+    }
+
+    bool servo1_fwd = (servo_cmd == DRIVE_CMD_SERVO1_FWD) ||
+                      (servo_cmd == DRIVE_CMD_L1_SERVO1_FWD) ||
+                      (servo_cmd == DRIVE_CMD_L1_R1_SERVO1_FWD);
+    bool servo1_rev = (servo_cmd == DRIVE_CMD_SERVO1_REV) ||
+                      (servo_cmd == DRIVE_CMD_L1_SERVO1_REV) ||
+                      (servo_cmd == DRIVE_CMD_L1_R1_SERVO1_REV);
+    bool servo2_fwd = (servo_cmd == DRIVE_CMD_SERVO2_FWD) ||
+                      (servo_cmd == DRIVE_CMD_L1_SERVO2_FWD) ||
+                      (servo_cmd == DRIVE_CMD_L1_R1_SERVO2_FWD);
+    bool servo2_rev = (servo_cmd == DRIVE_CMD_SERVO2_REV) ||
+                      (servo_cmd == DRIVE_CMD_L1_SERVO2_REV) ||
+                      (servo_cmd == DRIVE_CMD_L1_R1_SERVO2_REV);
+
+    bool manual_ch4 = (g_servo_test_pulse != 0U) || stall_kick_active ||
+                      (live_cmd == 1U) || (live_cmd == 2U) || servo1_fwd ||
+                      servo1_rev || (now_ms < s_test_servo_until_ms);
+    if (manual_ch4) {
+      Servo_ClampLiftCancel(&s_clamp_lift_seq);
+    }
+
+    float auto_lift_dir = 0.0f;
+    bool auto_lift_active =
+        !g_estop_latched && !manual_ch4 &&
+        Servo_ClampLiftStep(&s_clamp_lift_seq, now_ms, &auto_lift_dir);
 
     if (g_servo_test_pulse != 0U) {
       /* Direct microsecond pulse test (e.g. 1000..2000 us) to calibrate modded
@@ -812,24 +830,40 @@ int main(void) {
     } else if (live_cmd == 2U) {
       Servo_SetSpeed360(SERVO_CH_4, -active_speed);
       Servo_Stop(SERVO_CH_5);
-    } else if (servo_cmd == DRIVE_CMD_SERVO1_FWD) {
-      /* Right Stick UP: Servo 1 quay thuận */
+    } else if (servo1_fwd) {
+      /* Right Stick UP: Servo 1 quay thuận (also active while holding L1 boost)
+       */
       Servo_SetSpeed360(SERVO_CH_4, active_speed);
       Servo_Stop(SERVO_CH_5);
-    } else if (servo_cmd == DRIVE_CMD_SERVO1_REV) {
-      /* Right Stick DOWN: Servo 1 quay ngược */
+    } else if (servo1_rev) {
+      /* Right Stick DOWN: Servo 1 quay ngược (also active while holding L1
+       * boost) */
       Servo_SetSpeed360(SERVO_CH_4, -active_speed);
       Servo_Stop(SERVO_CH_5);
-    } else if (servo_cmd == DRIVE_CMD_SERVO2_FWD) {
-      /* Right Stick LEFT: Servo 2 quay thuận */
-      Servo_Stop(SERVO_CH_4);
+    } else if (servo2_fwd) {
+      /* Right Stick LEFT: Servo 2 quay thuận (also active while holding L1
+       * boost) */
+      if (auto_lift_active) {
+        Servo_SetSpeed360(SERVO_CH_4, auto_lift_dir * active_speed);
+      } else {
+        Servo_Stop(SERVO_CH_4);
+      }
       Servo_SetSpeed360(SERVO_CH_5, active_speed);
-    } else if (servo_cmd == DRIVE_CMD_SERVO2_REV) {
-      /* Right Stick RIGHT: Servo 2 quay ngược */
-      Servo_Stop(SERVO_CH_4);
+    } else if (servo2_rev) {
+      /* Right Stick RIGHT: Servo 2 quay ngược (also active while holding L1
+       * boost) */
+      if (auto_lift_active) {
+        Servo_SetSpeed360(SERVO_CH_4, auto_lift_dir * active_speed);
+      } else {
+        Servo_Stop(SERVO_CH_4);
+      }
       Servo_SetSpeed360(SERVO_CH_5, -active_speed);
     } else if (now_ms < s_test_servo_until_ms) {
       Servo_SetSpeed360(SERVO_CH_4, s_test_servo_speed);
+      Servo_Stop(SERVO_CH_5);
+    } else if (auto_lift_active) {
+      /* Auto-lift after R1 clamp: 300ms wait -> 100ms lift up on SERVO_CH_4 */
+      Servo_SetSpeed360(SERVO_CH_4, auto_lift_dir * active_speed);
       Servo_Stop(SERVO_CH_5);
     } else {
       Servo_Stop(SERVO_CH_4);
@@ -875,7 +909,8 @@ int main(void) {
           s_last_reconnect_ms = now_ms;
           if (BNO055_IMU_Init(&g_imu, &hi2c3)) {
             g_omni_ctrl.field_centric_invert = false;
-            g_omni_ctrl.rot_btn_invert = true; /* Both BNO085 and BNO055 Quaternion yield CCW+ yaw */
+            g_omni_ctrl.rot_btn_invert =
+                true; /* Both BNO085 and BNO055 Quaternion yield CCW+ yaw */
           }
         }
       }
@@ -899,32 +934,37 @@ int main(void) {
       float yaw_rel = imu_ok ? (g_imu.yaw - g_yaw_offset_deg) : 0.0f;
 
       if (s_auto_cal_phase == 1U) {
-        /* Phase 1: Spin gently in place (~40 RPM) across >= 360 deg until Mag calibrates */
+        /* Phase 1: Spin smoothly in place (~50 RPM) for >= 1.5..2 full turns
+         * so 9-DOF Magnetometer calibrates across the full 360-deg circle. */
         for (uint8_t i = 0U; i < DRIVE_OMNI_WHEEL_COUNT; i++) {
           modes[i] = RS485_WHEEL_VELOCITY;
-          targets[i] = 400;
+          targets[i] = 500;
         }
         float abs_yaw = fabsf(yaw_rel);
         uint32_t elapsed = (uint32_t)(now_ms - s_auto_cal_phase_ms);
-        if (((abs_yaw >= 360.0f) && (g_imu.calib.mag >= 3U)) ||
-            ((elapsed >= 5500U) && (abs_yaw >= 360.0f) && (g_imu.calib.mag >= 2U)) ||
-            (elapsed >= 8500U)) {
+        if (((abs_yaw >= 720.0f) && (g_imu.calib.mag >= 3U)) ||
+            ((elapsed >= 6500U) && (abs_yaw >= 540.0f) &&
+             (g_imu.calib.mag >= 2U)) ||
+            (elapsed >= 10000U)) {
           s_auto_cal_phase = 2U;
           s_auto_cal_phase_ms = now_ms;
           s_auto_cal_settle_ms = 0U;
         }
       } else if (s_auto_cal_phase == 2U) {
-        /* Phase 2: Hold completely still so BNO055 locks Gyro ZRO (gyro == 3) */
+        /* Phase 2: Hold completely still so Gyro ZRO / On-Table lock stabilizes
+         */
         for (uint8_t i = 0U; i < DRIVE_OMNI_WHEEL_COUNT; i++) {
           modes[i] = RS485_WHEEL_BRAKE;
           targets[i] = 0;
         }
         uint32_t elapsed = (uint32_t)(now_ms - s_auto_cal_phase_ms);
-        if ((elapsed >= 1200U) && ((g_imu.calib.gyro >= 3U) || (elapsed >= 2500U))) {
+        if ((elapsed >= 1500U) &&
+            ((g_imu.calib.gyro >= 3U) || (elapsed >= 2500U))) {
           s_auto_cal_phase = 3U;
         }
       } else if (s_auto_cal_phase == 3U) {
-        /* Phase 3: Persist 22B offsets to Flash Sector 11 & switch to NDOF_FMC_OFF */
+        /* Phase 3: Persist calibrated DCD/offsets to Flash & freeze dynamic Mag
+         * FMC */
         RS485_MultiCmd_t brake_cmd = {0};
         brake_cmd.num_wheels = DRIVE_OMNI_WHEEL_COUNT;
         for (uint8_t i = 0U; i < DRIVE_OMNI_WHEEL_COUNT; i++) {
@@ -940,22 +980,34 @@ int main(void) {
         now_ms = HAL_GetTick();
         g_last_rs485_tx_ms = now_ms;
         s_auto_cal_grace_until_ms = now_ms + 400U;
+        Drive_OmniCtrlZeroHeading(&g_omni_ctrl);
         g_omni_ctrl.field_centric = true;
         g_omni_ctrl.heading_hold = true;
         g_omni_ctrl.target_heading_deg = 0.0f;
-        g_omni_ctrl.slew_heading_deg = Drive_WrapAngleDeg(g_imu.yaw - g_yaw_offset_deg);
+        g_omni_ctrl.slew_heading_deg =
+            Drive_WrapAngleDeg(g_imu.yaw - g_yaw_offset_deg);
+        g_omni_ctrl.prev_yaw_deg = g_imu.yaw - g_yaw_offset_deg;
+        g_omni_ctrl.has_prev_yaw = true;
+        g_omni_ctrl.rot_ramp_ticks = DRIVE_OMNI_HEADING_RAMP_TICKS;
         g_omni_ctrl.heading_settled = false;
-        s_auto_cal_phase = 4U;
-        s_auto_cal_phase_ms = now_ms;
-        s_auto_cal_settle_ms = 0U;
+        if (g_imu.op_mode == BNO055_OPERATION_MODE_IMU) {
+          s_auto_cal_phase = 0U;
+          s_imu_cal_led_state = 2U; /* Chasing LEDs confirm 6-DOF save */
+          s_imu_cal_led_start_ms = now_ms;
+        } else {
+          s_auto_cal_phase = 4U;
+          s_auto_cal_phase_ms = now_ms;
+          s_auto_cal_settle_ms = 0U;
+        }
       } else if (s_auto_cal_phase == 4U) {
-        /* Phase 4: Smoothly rotate back to original 0.0 deg square field orientation */
+        /* Phase 4: Smoothly rotate back to original 0.0 deg square field
+         * orientation */
         Drive_Ps2Input_t rot_in = {0};
         rot_in.joy_sum[0] = 100U;
         rot_in.joy_sum[1] = 100U;
         rot_in.valid = true;
-        Drive_OmniCtrlStep(&g_omni_ctrl, &rot_in, false, yaw_rel,
-                           imu_ok, DRIVE_DEFAULT_MAX_RPMX10, modes, targets);
+        Drive_OmniCtrlStep(&g_omni_ctrl, &rot_in, false, yaw_rel, imu_ok,
+                           DRIVE_DEFAULT_MAX_RPMX10, modes, targets);
         uint32_t elapsed = (uint32_t)(now_ms - s_auto_cal_phase_ms);
         if (fabsf(Drive_WrapAngleDeg(0.0f - yaw_rel)) < 1.5f) {
           if (s_auto_cal_settle_ms == 0U) {
@@ -968,7 +1020,7 @@ int main(void) {
         } else {
           s_auto_cal_settle_ms = 0U;
         }
-        if ((s_auto_cal_phase == 4U) && (elapsed >= 2500U)) {
+        if ((s_auto_cal_phase == 4U) && (elapsed >= 3000U)) {
           s_auto_cal_phase = 0U;
           s_imu_cal_led_state = 2U;
           s_imu_cal_led_start_ms = now_ms;
@@ -1039,9 +1091,10 @@ int main(void) {
         }
         s_prev_wheel_alive[i] = g_wheel_alive[i];
       }
-      /* Maintain full velocity Ki (2000 m-units) at all times so PidBoard integral term
-       * accumulates torque to overcome static friction at crawl/trim speeds.
-       * Prevents motor stalling, sluggish deadband, and driver overcurrent trips. */
+      /* Maintain full velocity Ki (2000 m-units) at all times so PidBoard
+       * integral term accumulates torque to overcome static friction at
+       * crawl/trim speeds. Prevents motor stalling, sluggish deadband, and
+       * driver overcurrent trips. */
       int32_t target_ki_m = g_pidboard_vel_ki_m;
 
       bool idle_refresh_due =
@@ -1050,11 +1103,11 @@ int main(void) {
            ((uint32_t)(now_ms - s_pid_last_sync_ms) >= 3000U));
       if (s_pid_cfg_stage == 0U) {
         if (target_ki_m != s_sent_ki_m) {
-          /* Immediate Ki switch for D-pad micro-adjustment (Ki=0 wipes integral lag) */
+          /* Immediate Ki switch for D-pad micro-adjustment (Ki=0 wipes integral
+           * lag) */
           s_pid_cfg_stage = 1U;
           s_pid_last_sync_ms = now_ms;
-        } else if (idle_refresh_due ||
-                   (g_pidboard_vel_kp_m != s_sent_kp_m)) {
+        } else if (idle_refresh_due || (g_pidboard_vel_kp_m != s_sent_kp_m)) {
           s_pid_cfg_stage = 2U;
           s_pid_last_sync_ms = now_ms;
         }
@@ -1085,48 +1138,98 @@ int main(void) {
     }
 
     /* 6. Forward state to Autonomous Robot (MainRB2 = RF_NODE_AUTO) when
-     * user presses START (146) on TDK via exact uint8_t match */
-    /* When no button is pressed or released: HC-12 remains 100% silent in RX
-     * listen mode (NO TX) to avoid channel congestion and prevent spurious transmissions */
-    bool trigger_auto = g_tdk_link_ok && (btn_cmd == DRIVE_CMD_START_AUTO);
+     * user presses START (146) on TDK OR holds R1 >1s while opening clamp
+     * (35 -> 0 deg). If either trigger stays held continuously, repeat a
+     * fresh 250ms START pulse (5x START + 5x NONE release) every 1.0s so R2
+     * cleanly detects a new rising edge even if an earlier burst was missed. */
+    bool start_btn_now = g_tdk_link_ok && (btn_cmd == DRIVE_CMD_START_AUTO);
+    static bool s_prev_start_btn = false;
+    static bool s_start_pulse_active = false;
+    static uint32_t s_start_hold_ref_ms = 0U;
+    static uint32_t s_start_pulse_until_ms = 0U;
+
+    if (!g_tdk_link_ok || g_estop_latched) {
+      s_start_pulse_active = false;
+      s_prev_start_btn = false;
+    } else {
+      if (start_btn_now && !s_prev_start_btn) {
+        s_start_hold_ref_ms = now_ms;
+        s_start_pulse_active = true;
+        s_start_pulse_until_ms = now_ms + SERVO_R1_AUTO_START_PULSE_MS;
+      } else if (start_btn_now &&
+                 ((uint32_t)(now_ms - s_start_hold_ref_ms) >=
+                  SERVO_R1_AUTO_START_REPEAT_MS)) {
+        s_start_hold_ref_ms = now_ms;
+        s_start_pulse_active = true;
+        s_start_pulse_until_ms = now_ms + SERVO_R1_AUTO_START_PULSE_MS;
+      }
+      s_prev_start_btn = start_btn_now;
+
+      if (s_start_pulse_active &&
+          ((int32_t)(now_ms - s_start_pulse_until_ms) >= 0)) {
+        s_start_pulse_active = false;
+      }
+    }
+
+    bool trigger_auto = g_tdk_link_ok && !g_estop_latched &&
+                        (s_start_pulse_active || r1_trigger_auto);
 
     static bool s_prev_trigger_auto = false;
     static uint8_t s_auto_burst_cnt = 0U;
     static uint8_t s_auto_release_burst_cnt = 0U;
+    static bool s_auto_release_pending = false;
 
     if (trigger_auto && !s_prev_trigger_auto) {
-      /* Rising edge of trigger: burst of 5 frames with TRIGGER_R2 = 1, cmd = RF_AUTO_CMD_START */
+      /* Rising edge of trigger: burst of 5 frames with TRIGGER_R2 = 1, cmd =
+       * RF_AUTO_CMD_START */
       s_auto_burst_cnt = 5U;
       s_auto_release_burst_cnt = 0U;
+      s_auto_release_pending = false;
     } else if (!trigger_auto && s_prev_trigger_auto) {
-      /* Falling edge of trigger: burst of 5 release frames with TRIGGER_R2 = 0, cmd = RF_AUTO_CMD_NONE
-       * Guarantees R2 edge detector clears so subsequent START presses trigger reliably */
-      s_auto_release_burst_cnt = 5U;
-      s_auto_burst_cnt = 0U;
+      /* Falling edge of trigger: queue 5 release frames AFTER any in-flight
+       * START burst finishes so R2 always sees all 5 START frames first and then
+       * clears its edge detector for subsequent presses. */
+      if (s_auto_burst_cnt > 0U) {
+        s_auto_release_pending = true;
+      } else {
+        s_auto_release_burst_cnt = 5U;
+      }
     }
     s_prev_trigger_auto = trigger_auto;
+
+    if ((s_auto_burst_cnt == 0U) && s_auto_release_pending) {
+      s_auto_release_pending = false;
+      s_auto_release_burst_cnt = 5U;
+    }
 
     bool send_auto_frame = false;
     uint8_t frame_cmd = RF_AUTO_CMD_NONE;
     bool frame_trigger_bit = false;
+    bool auto_tdma_burst_ok =
+        (forward_now && ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 15U)) ||
+        ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 35U);
+    bool auto_tdma_keep_ok =
+        (forward_now && ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 55U)) ||
+        ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 75U);
 
     if (s_auto_burst_cnt > 0U) {
-      if ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 20U) {
+      if (auto_tdma_burst_ok) {
         send_auto_frame = true;
         frame_cmd = RF_AUTO_CMD_START;
         frame_trigger_bit = true;
         s_auto_burst_cnt--;
       }
     } else if (s_auto_release_burst_cnt > 0U) {
-      if ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 20U) {
+      if (auto_tdma_burst_ok) {
         send_auto_frame = true;
         frame_cmd = RF_AUTO_CMD_NONE;
         frame_trigger_bit = false;
         s_auto_release_burst_cnt--;
       }
     } else if (trigger_auto) {
-      /* While button is held, continue transmitting every 60 ms */
-      if ((uint32_t)(now_ms - g_last_auto_tx_ms) >= 60U) {
+      /* While trigger pulse is active, align backup START frames cleanly after
+       * TDK RX slot */
+      if (auto_tdma_keep_ok) {
         send_auto_frame = true;
         frame_cmd = RF_AUTO_CMD_START;
         frame_trigger_bit = true;
@@ -1148,8 +1251,13 @@ int main(void) {
       auto_msg.limit_mask = CD4067_GetLimitMask();
       auto_msg.arg0 = (int16_t)g_tdk_cmd.joy_left[0];
       auto_msg.arg1 = (int16_t)g_tdk_cmd.joy_left[1];
-      auto_msg.arg2 = (int16_t)(((uint16_t)btn_cmd << 8U) |
-                                ((btn_cmd == DRIVE_CMD_START_AUTO) ? DRIVE_PS2_B0_START : 0U));
+      uint8_t auto_btn_cmd =
+          frame_trigger_bit ? DRIVE_CMD_START_AUTO
+                            : ((btn_cmd == DRIVE_CMD_START_AUTO) ? DRIVE_CMD_NONE
+                                                                 : btn_cmd);
+      auto_msg.arg2 =
+          (int16_t)(((uint16_t)auto_btn_cmd << 8U) |
+                    (frame_trigger_bit ? DRIVE_PS2_B0_START : 0U));
       auto_msg.arg3 = (int16_t)(g_imu.yaw * 10.0f);
       (void)RF_HC12_SendManualToAuto(&g_rf, RF_NODE_AUTO, &auto_msg);
     }
@@ -1174,9 +1282,8 @@ int main(void) {
           (g_imu.yaw < 0.0f && y_i == 0) ? "-" : "", (long)y_i, (long)y_f,
           (long)t_i, g_imu.calib.sys, g_imu.calib.gyro, g_imu.calib.accel,
           g_imu.calib.mag, (unsigned long)g_imu.mode_resets,
-          (unsigned long)g_imu.quat_err_count,
-          (unsigned long)g_imu.spike_count, (unsigned long)g_imu.recoveries,
-          (unsigned long)g_imu.ok_count);
+          (unsigned long)g_imu.quat_err_count, (unsigned long)g_imu.spike_count,
+          (unsigned long)g_imu.recoveries, (unsigned long)g_imu.ok_count);
       (void)p_i;
       (void)p_f;
       (void)r_i;
