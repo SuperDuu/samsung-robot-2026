@@ -20,3 +20,6 @@ firmware/workspace_headless/
 # Local editor settings
 .vscode/
 
+# Compiled host test binary
+tests/run_all_tests
+
