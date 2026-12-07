@@ -97,7 +97,7 @@ typedef enum {
 #define STRAIGHT_TEST_DURATION_MS 1000U
 #define STRAIGHT_TEST_MAX_RPMX10 1000
 #define FRONT_LINE_SWEEP_TIMEOUT_MS 100U
-#define FRONT_LINE_CRUISE_RPMX10 1450
+#define FRONT_LINE_CRUISE_RPMX10 1550
 #define LINE_CAL_STABLE_SAMPLES 25U /* 250 ms at the 10 ms control tick */
 #define LINE_CAL_STABILITY_ADC 150
 #define LINE_CAL_SURFACE_TIMEOUT_MS 60000U
@@ -108,17 +108,20 @@ typedef enum {
 #define BAUMER_SERVO_ACTIVE_DEG 240.0f
 #define BAUMER_SERVO_RAMP_MS 150U        /* Thoi gian ramp ngan 220 <-> 240 do (250 ms) */
 #define BAUMER_SERVO_LONG_RAMP_MS 1000U  /* Thoi gian ramp hanh trinh dai 0 <-> 240 do tu tu, khong giat (1400 ms) */
-#define BAUMER_BRAKE_SETTLE_MS 120U      /* Thoi gian phanh dung han truoc khi bat dau nan goc (120 ms) */
+#define BAUMER_BRAKE_SETTLE_MS 100U      /* Thoi gian phanh dung han truoc khi bat dau nan goc (120 ms) */
 #define BAUMER_ALIGN_TOLERANCE_DEG 1.0f  /* Dung sai goc de coi la da nan dung (1.0 do) */
-#define BAUMER_ALIGN_MIN_RPMX10 250       /* Toc do xoay nan goc toi thieu (25 RPM - em, khong nay qua vung dung sai) */
+#define BAUMER_ALIGN_MIN_RPMX10 250      /* Toc do xoay nan goc toi thieu (25 RPM - em, khong nay qua vung dung sai) */
 #define BAUMER_ALIGN_MAX_RPMX10 1000      /* Toc do xoay nan goc toi da (100 RPM) */
 #define BAUMER_ALIGN_TIMEOUT_MS 1500U    /* Watchdog an toan nan goc (1.5s - uu tien chot theo IMU) */
+#define BAUMER_RESUME_DEADTIME_MS 600U   /* Deadtime bo qua BAUMER sau khi nhan tin hieu di tiep (0.6s) */
+#define BAUMER_RELEASE_DEBOUNCE_MS 50U   /* BAUMER phai tat lien tuc 50ms moi tinh la da nha hop */
 #define BAUMER_3RD_TRIGGER_INDEX 3U      /* Lan mo/bat thu 3 cua BAUMER */
 #define BAUMER_3RD_PASS_RPMX10 1000      /* Toc do di qua hop lan thu 3 (100 RPM) */
 #define BAUMER_3RD_OFF_DEBOUNCE_MS 200U  /* Loc nhieu khi BAUMER tat */
 #define BAUMER_3RD_TURN_CW_DEG 20.0f     /* Goc quay phai sau khi BAUMER tat o lan thu 3 (20 do) */
 #define BAUMER_3RD_TURN_TIMEOUT_MS 2500U /* Watchdog an toan quay phai 15 do (uu tien du goc IMU) */
 #define OBSTACLE_RESUME_DELAY_MS 1000U   /* Thoi gian cho sau khi het vat can Omron/Autonics moi di tiep (1.0 giay) */
+#define RF_TRIGGER_COOLDOWN_MS 2000U     /* Khoang cach toi thieu 2s giua 2 lan nhan tin hieu HC12 tu R1 */
 #define OMRON_CONFIRM_WAIT_MS 2000U      /* Wait 2s before checking if OMRON is still active */
 #define REVERSE_SWEEP_RPMX10 -2500       /* Toc do lui thang quet line toi da (-250 RPM) */
 #define REVERSE_SWEEP_START_RPMX10 -800  /* Toc do lui khoi dau em ai (-25 RPM - chong truot banh) */
@@ -191,8 +194,8 @@ static Drive_StraightState_t g_line_straight = {0};
 static uint32_t g_line_sweep_seq = 0U;
 static uint32_t g_line_sweep_ms = 0U;
 static const Drive_LineGains_t g_front_line_gains = {
-    .kp_rpmx10_per_err = 12,
-    .kd_rpmx10_per_derr = 3,
+    .kp_rpmx10_per_err = 11,
+    .kd_rpmx10_per_derr = 4,
     .max_abs_rpm_x10 = DRIVE_DEFAULT_MAX_RPMX10,
 };
 static const Drive_LineGains_t g_line_gains = {DRIVE_LINE_KP_DEFAULT,
@@ -253,6 +256,10 @@ static float g_turn_cw_target_yaw_deg = 0.0f;
 static uint8_t g_turn_cw_aligned_cycles = 0U;
 static uint32_t g_turn_cw_start_ms = 0U;
 static bool g_baumer_must_release = false;
+volatile uint32_t g_baumer_deadtime_ms = BAUMER_RESUME_DEADTIME_MS;
+static uint32_t g_baumer_deadtime_start_ms = 0U;
+static bool g_baumer_deadtime_active = false;
+static uint32_t g_baumer_release_start_ms = 0U;
 volatile uint8_t g_baumer_trigger_count = 0U;
 volatile int16_t g_baumer_3rd_pass_rpm_x10 = BAUMER_3RD_PASS_RPMX10;
 volatile float g_baumer_3rd_turn_deg = BAUMER_3RD_TURN_CW_DEG;
@@ -826,8 +833,17 @@ static void main_update_track_sensors(uint32_t now_ms) {
     break;
 
   case TRACK_FSM_CRUISE:
+    if (g_baumer_deadtime_active) {
+      if ((uint32_t)(now_ms - g_baumer_deadtime_start_ms) < g_baumer_deadtime_ms) {
+        g_baumer_release_start_ms = 0U;
+        break;
+      }
+      g_baumer_deadtime_active = false;
+    }
+
     /* Khi BAUMER bat duoc -> dem so lan bat; lan 3 xu ly dac biet, lan khac phanh & nan goc */
     if (g_baumer_active) {
+      g_baumer_release_start_ms = 0U;
       if (g_baumer_must_release) {
         /* Hop cu chua nha / robot vua tiep tuc chay -> chua kich hoat */
         break;
@@ -850,7 +866,15 @@ static void main_update_track_sensors(uint32_t now_ms) {
       }
       break;
     } else {
-      g_baumer_must_release = false; /* Da nha khoi vung cam bien, san sang bat hop tiep theo */
+      if (g_baumer_must_release) {
+        if (g_baumer_release_start_ms == 0U) {
+          g_baumer_release_start_ms = now_ms;
+        } else if ((uint32_t)(now_ms - g_baumer_release_start_ms) >= BAUMER_RELEASE_DEBOUNCE_MS) {
+          g_baumer_must_release = false; /* Da nha on dinh >= 50ms, san sang bat hop tiep theo */
+        }
+      } else {
+        g_baumer_release_start_ms = 0U;
+      }
     }
     break;
 
@@ -959,6 +983,9 @@ void MainRB2_EnableLineFollow(bool enable, int16_t base_rpm_x10) {
     g_turn_cw_start_ms = 0U;
     g_baumer_aligned_cycles = 0U;
     g_baumer_must_release = false;
+    g_baumer_deadtime_active = false;
+    g_baumer_deadtime_start_ms = 0U;
+    g_baumer_release_start_ms = 0U;
     g_baumer_trigger_count = 0U;
     g_baumer_3rd_off_start_ms = 0U;
     g_obstacle_hold_active = false;
@@ -979,6 +1006,9 @@ void MainRB2_EnableLineFollow(bool enable, int16_t base_rpm_x10) {
     g_track_fsm = TRACK_FSM_CRUISE;
     g_baumer_aligned_cycles = 0U;
     g_baumer_must_release = false;
+    g_baumer_deadtime_active = false;
+    g_baumer_deadtime_start_ms = 0U;
+    g_baumer_release_start_ms = 0U;
     g_baumer_trigger_count = 0U;
     g_baumer_3rd_off_start_ms = 0U;
     g_obstacle_hold_active = false;
@@ -1150,7 +1180,9 @@ int main(void)
     * RF_NODE_TDK */
    static bool s_rf_sw1_trigger = false;
    static bool s_rf_trigger_latched = false;
+   static bool s_rf_has_triggered = false;
    static uint32_t s_last_rf_frame_rx_ms = 0U;
+   static uint32_t s_last_rf_trigger_ms = 0U;
 
    /* Tu dong re-arm khi nguoi dung tha tay (R1 ngat phat song > 400ms) */
    if ((uint32_t)(now_ms - s_last_rf_frame_rx_ms) >= 400U) {
@@ -1170,10 +1202,13 @@ int main(void)
                        ((g_manual_msg.arg2 & (int16_t)DRIVE_PS2_B0_START) != 0);
 
      if (rf_trigger) {
-       if (!s_rf_trigger_latched) {
+       bool cooldown_ok = !s_rf_has_triggered ||
+                          ((uint32_t)(now_ms - s_last_rf_trigger_ms) >= RF_TRIGGER_COOLDOWN_MS);
+       if (!s_rf_trigger_latched && cooldown_ok) {
          s_rf_trigger_latched = true;
-         /* Bat co g_pending_sw1_edge tuong duong nhu nguoi bam nut SW1 vat ly tren bo mach R2 */
-         g_pending_sw1_edge = true;
+         s_rf_has_triggered = true;
+         s_last_rf_trigger_ms = now_ms;
+         /* Bat co s_rf_sw1_trigger de Start/Chay tiep tu R1 (khong reset khi dang chay) */
          s_rf_sw1_trigger = true;
          MainRB2_ClearWheelFaults();
        }
@@ -1204,8 +1239,10 @@ int main(void)
 
    /* 4. SW1 starts/stops line following; SW2 toggles 2-pt line cal + Flash save */
    Buttons_Update(now_ms);
-   bool sw1_pressed = Buttons_ConsumePressed(BTN_SW1) || s_rf_sw1_trigger;
+   bool sw1_phys_pressed = Buttons_ConsumePressed(BTN_SW1);
+   bool sw1_rf_pressed = s_rf_sw1_trigger;
    s_rf_sw1_trigger = false;
+   bool sw1_pressed = sw1_phys_pressed || sw1_rf_pressed;
    if (sw1_pressed) {
      if ((g_drive_mode == MAINRB2_DRIVE_LINE_FOLLOW) &&
          (g_track_fsm == TRACK_FSM_BAUMER_STRUCK)) {
@@ -1221,14 +1258,19 @@ int main(void)
        g_baumer_struck_ms = 0U;
        g_baumer_3rd_off_start_ms = 0U;
        g_baumer_must_release = true;
+       g_baumer_release_start_ms = 0U;
+       g_baumer_deadtime_active = true;
+       g_baumer_deadtime_start_ms = now_ms;
        Drive_LineFollowReset(&g_line_state);
        g_line_straight = (Drive_StraightState_t){0};
-     } else if (g_drive_mode == MAINRB2_DRIVE_LINE_FOLLOW) {
+     } else if (sw1_phys_pressed && (g_drive_mode == MAINRB2_DRIVE_LINE_FOLLOW)) {
        MainRB2_EnableLineFollow(false, 0);
        g_track_fsm = TRACK_FSM_CANCELLED;
        if (g_auto.state == ITC_STATE_IDLE) {
          g_drive_mode = MAINRB2_DRIVE_AUTO;
        }
+     } else if (g_drive_mode == MAINRB2_DRIVE_LINE_FOLLOW) {
+       /* Tin hieu HC12 tu R1 gui lai luc xe dang chay (ke ca luc dang dung Omron/Autonics): khong reset xe */
      } else if (g_pidboard_test.enable != 0U) {
        g_pidboard_test.status = PIDBOARD_TEST_STOPPED_BY_SW1;
        g_pidboard_test_requires_rearm = true;
@@ -1335,8 +1377,6 @@ int main(void)
                          obstacle_hold;
      float servo_ch4_target_deg;
      if ((g_drive_mode != MAINRB2_DRIVE_LINE_FOLLOW) ||
-         (g_track_fsm == TRACK_FSM_REVERSE_SWEEP) ||
-         (g_track_fsm == TRACK_FSM_TURN_CW_30) ||
          (g_track_fsm == TRACK_FSM_CANCELLED)) {
        servo_ch4_target_deg = g_baumer_servo_init_deg;
      } else if (g_track_fsm == TRACK_FSM_BAUMER_STRUCK) {
