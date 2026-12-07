@@ -64,16 +64,22 @@ typedef struct
 /* Probes bus for BNO08x at 0x4A or 0x4B */
 bool BNO08X_Detect(I2C_HandleTypeDef *hi2c, uint8_t *found_addr);
 
-/* Initializes BNO08x and enables Game Rotation Vector (6-DOF, 0 drift) at specified interval */
+/* Configures Hillcrest MotionEngine runtime dynamic calibration (SH-2 0x07).
+ * Disabling Mag/Accel after saving DCD freezes the calibrated profile like NDOF_FMC_OFF. */
+bool BNO08X_SetCalConfig(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit,
+                         bool accel_en, bool gyro_en, bool mag_en,
+                         bool planar_en, bool on_table_en);
+
+/* Initializes BNO08x and enables 6-DOF Game Rotation Vector (0x08) at specified interval */
 bool BNO08X_Init(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit, uint32_t report_interval_us);
 
 /* Polls BNO08x for newest rotation vector report. Returns true if new orientation parsed */
 bool BNO08X_Poll(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit, BNO08X_Rotation_t *rot);
 
-/* Persists current RAM Accel+Gyro+Mag calibration into BNO085 internal non-volatile Flash (DCD) */
+/* Persists current RAM Accel+Gyro calibration into BNO085 internal non-volatile Flash (DCD) */
 bool BNO08X_SaveCalibration(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit);
 
-/* Clears old DCD calibration, resets BNO085, and re-enables 9-DOF Rotation Vector + background cal */
+/* Clears old DCD calibration, resets BNO085, and re-enables 6-DOF Game Rotation Vector (0x08) + Accel/Gyro cal */
 bool BNO08X_ClearCalibration(I2C_HandleTypeDef *hi2c, uint8_t addr_7bit, uint32_t report_interval_us);
 
 #ifdef __cplusplus
