@@ -6,6 +6,12 @@
 _restore_backup*/
 .history/
 
+# SolidWorks temporary and mesh files
+*.stl
+*.STL
+~$*.SLD*
+~$*.sld*
+
 # Math foundations (Strict rule: MUST NOT be committed to git)
 MATH_FOUNDATIONS.md
 

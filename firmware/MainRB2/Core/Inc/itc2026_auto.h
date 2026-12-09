@@ -20,7 +20,7 @@ extern "C" {
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ITC_BASE_RUN_RPMX10            1800  /* Nominal circular track cruise speed */
+#define ITC_BASE_RUN_RPMX10            1500  /* Nominal circular track cruise speed */
 #define ITC_EXIT_BOX_RPMX10            1400  /* Start-box exit cruise speed */
 #define ITC_EXIT_BOX_TIMEOUT_MS        2500U /* Max ms searching for track line from Start Box */
 #define ITC_EXIT_HEADING_KP_RPMX10     15    /* Heading hold gain while exiting Start Box */
@@ -109,6 +109,7 @@ typedef struct
 
 void ITC_AutoInit(ITC_Auto_t *fsm, int16_t cruise_rpm_x10, float default_exit_yaw_deg);
 void ITC_AutoSetCruiseSpeed(ITC_Auto_t *fsm, int16_t cruise_rpm_x10);
+void ITC_AutoCancelCalibration(ITC_Auto_t *fsm, uint32_t now_ms);
 void ITC_AutoStep(ITC_Auto_t *fsm, const ITC_AutoInput_t *in, ITC_AutoOutput_t *out);
 
 #ifdef __cplusplus

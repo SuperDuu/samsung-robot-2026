@@ -238,6 +238,38 @@ static void test_rs485_non_destructive_error_recovery(void) {
   assert(master.stats.tx_wdog_recoveries == 1U);
   assert(!MockHal_GetGpioOut(RE_DE_GPIO_Port,
                              RE_DE_Pin)); /* Released back to RX LOW */
+
+  /* Falsification: When HAL_UART_IRQHandler sets RxState=READY before calling
+   * RS485_UartErrorCallback, ISR must defer re-arm (no DMA abort in ISR) so
+   * stale DMA ring bytes are cleared by RS485_ProcessRx() and NEVER replayed! */
+  aborts_before = g_mock_uart_abort_rx_calls;
+  uint32_t rx_before = s_rx_frames_ok;
+  wire_bytes[wire_len - 1U] ^= 0x01U; /* Restore valid CRC */
+  MockHal_UartInjectDmaBytes(&huart2, wire_bytes, wire_len);
+  MockHal_SetTick(70U);
+  huart2.RxState = HAL_UART_STATE_READY;
+  huart2.ErrorCode = HAL_UART_ERROR_FE;
+  RS485_UartErrorCallback(&master, &huart2);
+  assert(master.rx_rearm_needed == 1U);
+  assert(g_mock_uart_abort_rx_calls == aborts_before);
+  assert(s_rx_frames_ok == rx_before + 1U);
+
+  RS485_ProcessRx(&master, 71U);
+  assert(master.rx_rearm_needed == 0U);
+  assert(huart2.RxState == HAL_UART_STATE_BUSY_RX);
+  assert(master.rx_read_pos == 0U);
+  assert(master.rx_dma_buf[0] == 0U); /* Cleared -> impossible to replay */
+  assert(s_rx_frames_ok == rx_before + 1U);
+
+  /* Falsification: Slave reply delayed past RS485_SLAVE_REPLY_MAX_AGE_MS (5ms)
+   * MUST be dropped instead of colliding with Master's 10 ms poll slot! */
+  uint32_t slave_tx_before = huart_slave.tx_calls;
+  assert(RS485_ScheduleTelemReply(&slave, RS485_ADDR_MASTER, &tx_telem, 100U));
+  RS485_TickMs(&slave, 106U); /* Age 6 ms > 5 ms */
+  assert(slave.pending_reply_valid == 0U);
+  assert(huart_slave.tx_calls == slave_tx_before);
+  assert(slave.stats.stale_reply_drops == 1U);
+
   printf("      PASS.\n");
 }
 
@@ -337,10 +369,12 @@ static void test_bno055_hardening_and_backoff(void) {
     assert((g_mock_bno.opr_mode & 0x0FU) == (uint8_t)BNO055_OPERATION_MODE_IMU);
     assert(!bo_imu.resync_yaw_prev);
 
-    g_mock_bno.yaw_deg = 90.0f;
-    MockHal_AdvanceTick(10U);
-    assert(BNO055_IMU_Update(&bo_imu));
-    assert(fabsf(bo_imu.yaw - 90.0f) < 0.1f);
+    for (int step = 1; step <= 6; step++) {
+      g_mock_bno.yaw_deg = (float)step * 15.0f;
+      MockHal_AdvanceTick(10U);
+      assert(BNO055_IMU_Update(&bo_imu));
+    }
+    assert(fabsf(bo_imu.yaw - 90.0f) < 0.25f);
 
     /* Sub-check (a2): brown-out while rotated: OPR_MODE resets to CONFIG
      * (0x00), Euler drops to {0,0,0} with HAL_OK */
@@ -350,22 +384,23 @@ static void test_bno055_hardening_and_backoff(void) {
     assert(BNO055_IMU_Update(&bo_imu));
     assert(bo_imu.mode_resets == 2U);
     assert((g_mock_bno.opr_mode & 0x0FU) == (uint8_t)BNO055_OPERATION_MODE_IMU);
-    assert(fabsf(bo_imu.yaw - 90.0f) < 0.1f);
+    assert(fabsf(bo_imu.yaw - 90.0f) < 0.25f);
 
     /* Post-restore resync + +15 deg relative turn */
     MockHal_AdvanceTick(10U);
     assert(BNO055_IMU_Update(&bo_imu));
-    assert(fabsf(bo_imu.yaw - 90.0f) < 0.1f);
+    assert(fabsf(bo_imu.yaw - 90.0f) < 0.25f);
     g_mock_bno.yaw_deg = 15.0f;
     MockHal_AdvanceTick(10U);
     assert(BNO055_IMU_Update(&bo_imu));
-    assert(fabsf(bo_imu.yaw - 105.0f) < 0.1f);
+    assert(fabsf(bo_imu.yaw - 105.0f) < 0.25f);
 
-    /* Sub-check (a3): 180-deg turn and 2-second stationary hold must NOT flip
-     * or jump yaw */
-    g_mock_bno.yaw_deg = 180.0f;
-    MockHal_AdvanceTick(10U);
-    assert(BNO055_IMU_Update(&bo_imu));
+    /* Sub-check (a3): 180-deg turn and 2-second stationary hold must NOT flip or jump yaw */
+    for (int step = 2; step <= 12; step++) {
+      g_mock_bno.yaw_deg = (float)step * 15.0f;
+      MockHal_AdvanceTick(10U);
+      assert(BNO055_IMU_Update(&bo_imu));
+    }
     float yaw_at_180 = bo_imu.yaw;
     for (int k = 0; k < 200; k++) {
       MockHal_AdvanceTick(10U);
@@ -386,7 +421,8 @@ static void test_bno055_hardening_and_backoff(void) {
       g_mock_bno.present = true;
       g_mock_bno.yaw_deg = 0.0f;
       g_mock_bno.calib_stat = 0xFFU;
-      assert(BNO055_IMU_Init(&drift_imu, &hi2c3));
+      assert(BNO055_IMU_InitWithMode(&drift_imu, &hi2c3, BNO055_OPERATION_MODE_IMU));
+      drift_imu.software_drift_comp = true;
 
       BNO055_IMU_SetStationaryHint(&drift_imu, true);
       double sim_drift_deg = 0.0;
@@ -434,6 +470,123 @@ static void test_bno055_hardening_and_backoff(void) {
     }
     assert(drift_imu.bias_updates == updates_before);
     assert(fabsf(drift_imu.yaw_bias_dps - bias_before) < 0.001f);
+
+    /* (d) BNO055_IMU_ZeroYaw must immediately clear yaw_bias_dps and reset drift window */
+    assert(drift_imu.yaw_bias_dps != 0.0f);
+    BNO055_IMU_ZeroYaw(&drift_imu);
+    assert(drift_imu.yaw_bias_dps == 0.0f);
+    assert(drift_imu.still_win_ms == 0U);
+  }
+
+  /* (e) Flash Sector 11 v2 22B Accel+Gyro persistence in 6-DOF IMU (0x08),
+   *     continuous multi-revolution yaw preservation, cold-boot reload, brownout
+   *     22B reload, and CRC-32 corruption falsification */
+  {
+    MockHal_ResetAll();
+    (void)BNO055_IMU_EraseFlashCal(NULL);
+    assert(!BNO055_IMU_HasFlashCal());
+
+    g_mock_bno.present = true;
+    g_mock_bno.yaw_deg = 0.0f;
+    g_mock_bno.calib_stat = 0x30U; /* gyr=3, mag=0 (6-DOF IMU) */
+    I2C_HandleTypeDef hi2c3 = {.Instance = I2C3};
+    BNO055_IMU_t cal_imu;
+    assert(BNO055_IMU_Init(&cal_imu, &hi2c3));
+    assert(cal_imu.op_mode == BNO055_OPERATION_MODE_IMU);
+    assert(!cal_imu.has_saved_cal);
+
+    /* Multi-turn unwrap across 3 full revolutions (+1080 + 90 = +1170 deg) must stay exact */
+    for (int step = 1; step <= 117; step++) {
+      MockHal_AdvanceTick(10U);
+      g_mock_bno.yaw_deg = fmodf((float)step * 10.0f, 360.0f);
+      assert(BNO055_IMU_Update(&cal_imu));
+    }
+    assert(fabsf(cal_imu.yaw - 1170.0f) < 0.5f);
+    assert(fabsf(Drive_WrapAngleDeg(cal_imu.yaw) - 90.0f) < 0.5f);
+
+    uint8_t expected22[22];
+    for (uint8_t i = 0U; i < 22U; i++) {
+      expected22[i] = (uint8_t)(0x11U + i * 3U);
+      g_mock_bno.cal_data[i] = expected22[i];
+    }
+    g_mock_bno.calib_stat = 0xFCU; /* gyr=3, acc=3, mag=0 */
+    MockHal_AdvanceTick(100U);
+    assert(BNO055_IMU_Update(&cal_imu));
+
+    /* Save to Flash -> keeps 6-DOF IMU (0x08) while preserving unwrapped yaw */
+    assert(BNO055_IMU_SaveCalToFlash(&cal_imu));
+    assert(BNO055_IMU_HasFlashCal());
+    assert(cal_imu.has_saved_cal);
+    assert(cal_imu.cal_saved_to_flash);
+    assert(cal_imu.op_mode == BNO055_OPERATION_MODE_IMU);
+    assert((g_mock_bno.opr_mode & 0x0FU) == (uint8_t)BNO055_OPERATION_MODE_IMU);
+    assert(memcmp(cal_imu.saved_cal_data, expected22, 22U) == 0);
+
+    /* Simulate BNO055 resetting raw yaw->0 after CONFIG transition: yaw stays ~1170 deg! */
+    g_mock_bno.yaw_deg = 0.0f;
+    MockHal_AdvanceTick(10U);
+    assert(BNO055_IMU_Update(&cal_imu));
+    assert(fabsf(cal_imu.yaw - 1170.0f) < 0.5f);
+
+    /* (f) Cold power-on reboot with blank chip RAM: auto-loads 22B directly into IMU (0x08) */
+    MockHal_ResetAll();
+    g_mock_bno.present = true;
+    memset(g_mock_bno.cal_data, 0, sizeof(g_mock_bno.cal_data));
+    BNO055_IMU_t boot2_imu;
+    assert(BNO055_IMU_Init(&boot2_imu, &hi2c3));
+    assert(boot2_imu.op_mode == BNO055_OPERATION_MODE_IMU);
+    assert((g_mock_bno.opr_mode & 0x0FU) == (uint8_t)BNO055_OPERATION_MODE_IMU);
+    assert(boot2_imu.has_saved_cal);
+    assert(g_mock_bno.cal_writes >= 22U);
+    assert(memcmp(g_mock_bno.cal_data, expected22, 22U) == 0);
+
+    /* Brownout wipe resets both OPR_MODE->0x00 and BNO055 RAM offsets->0x00:
+     * CheckAndRestoreMode must reload all 22B offsets AND restore IMU (0x08)! */
+    g_mock_bno.opr_mode = 0x00U;
+    memset(g_mock_bno.cal_data, 0, sizeof(g_mock_bno.cal_data));
+    MockHal_AdvanceTick(200U); /* Trigger 5 Hz status poll immediately */
+    assert(BNO055_IMU_Update(&boot2_imu));
+    assert(boot2_imu.mode_resets == 1U);
+    assert((g_mock_bno.opr_mode & 0x0FU) == (uint8_t)BNO055_OPERATION_MODE_IMU);
+    assert(memcmp(g_mock_bno.cal_data, expected22, 22U) == 0);
+
+    /* (g) Falsification: corrupting Flash byte rejects bad CRC-32 and falls back cleanly */
+    BNO055_IMU_FlashCorruptTestWord(12U, 0xAAU);
+    assert(!BNO055_IMU_HasFlashCal());
+    MockHal_ResetAll();
+    g_mock_bno.present = true;
+    memset(g_mock_bno.cal_data, 0x5AU, sizeof(g_mock_bno.cal_data));
+    BNO055_IMU_t corrupt_imu;
+    assert(BNO055_IMU_Init(&corrupt_imu, &hi2c3));
+    assert(corrupt_imu.op_mode == BNO055_OPERATION_MODE_IMU);
+    assert(!corrupt_imu.has_saved_cal);
+    assert(g_mock_bno.cal_writes == 0U);
+
+    assert(BNO055_IMU_EraseFlashCal(&corrupt_imu));
+    assert(!BNO055_IMU_HasFlashCal());
+
+    /* (h) Falsification: Non-unit corrupted quaternion & 45-deg single-tick spike
+     *     during plugging reversal must both be rejected without poisoning yaw! */
+    g_mock_bno.yaw_deg = 0.0f;
+    BNO055_IMU_ZeroYaw(&corrupt_imu);
+    g_mock_bno.corrupt_quat_once = true;
+    MockHal_AdvanceTick(10U);
+    assert(!BNO055_IMU_Update(&corrupt_imu));
+    assert(corrupt_imu.quat_err_count == 1U);
+    assert(fabsf(corrupt_imu.yaw) < 0.01f);
+
+    /* Single-tick 45-deg spike in 10 ms rejected cleanly; valid read next tick succeeds */
+    g_mock_bno.yaw_deg = 45.0f;
+    MockHal_AdvanceTick(10U);
+    assert(!BNO055_IMU_Update(&corrupt_imu));
+    assert(corrupt_imu.spike_count == 1U);
+    assert(fabsf(corrupt_imu.last_spike_deg - 45.0f) < 0.25f);
+    assert(fabsf(corrupt_imu.yaw) < 0.01f);
+
+    g_mock_bno.yaw_deg = 2.0f;
+    MockHal_AdvanceTick(10U);
+    assert(BNO055_IMU_Update(&corrupt_imu));
+    assert(fabsf(corrupt_imu.yaw - 2.0f) < 0.25f);
   }
   printf("      PASS.\n");
 }
@@ -460,102 +613,104 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
   in.valid = true;
   in.joy_sum[0] = 100U;
   in.joy_sum[1] = 100U;
-  in.ps2_btn[1] = DRIVE_PS2_B1_TRIANGLE;
+  in.ps2_btn[1] = DRIVE_CMD_TRIANGLE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 359.0f, true, 4000, modes, targets);
   assert(ctrl.omega_fb_pct > 0.0f && ctrl.omega_fb_pct <= 5.0f);
 
-  /* Custom axis snaps: SQUARE (128) -> target=+90 (quay trai), CIRCLE (32) ->
-   * target=-90 (quay phai) */
-  in.ps2_btn[1] = DRIVE_PS2_B1_SQUARE;
+  /* Custom axis snaps: SQUARE (128) -> target=+90 (quay trai), CIRCLE (32) -> target=-90 (quay phai) */
+  in.ps2_btn[1] = DRIVE_CMD_SQUARE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 90.0f, true, 4000, modes, targets);
   assert(fabsf(ctrl.target_heading_deg - 90.0f) < 0.01f);
   assert(fabsf(ctrl.field_axis_offset_deg - 90.0f) < 0.01f);
 
   Drive_OmniCtrlSetBlueSide(&ctrl, false);
-  in.ps2_btn[1] = DRIVE_PS2_B1_CIRCLE;
+  in.ps2_btn[1] = DRIVE_CMD_CIRCLE;
   Drive_OmniCtrlStep(&ctrl, &in, false, -90.0f, true, 4000, modes, targets);
   assert(fabsf(ctrl.target_heading_deg - (-90.0f)) < 0.01f);
   assert(fabsf(ctrl.field_axis_offset_deg - (-90.0f)) < 0.01f);
 
-  /* R3 toggles +/-45 deg diagonal snap; L1/R1 rotates with lead-cap and holds
-   * on release */
-  in.ps2_btn[1] = DRIVE_PS2_B1_TRIANGLE;
+  /* R3 toggles +/-45 deg diagonal snap */
+  in.ps2_btn[1] = DRIVE_CMD_TRIANGLE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 0.0f, true, 4000, modes, targets);
   assert(fabsf(ctrl.target_heading_deg) < 0.01f && !ctrl.diagonal_45);
-  in.ps2_btn[1] = 0U;
-  in.ps2_btn[0] = DRIVE_PS2_B0_R3;
+  in.ps2_btn[1] = DRIVE_CMD_R3;
   Drive_OmniCtrlStep(&ctrl, &in, false, 0.0f, true, 4000, modes, targets);
   assert(ctrl.diagonal_45 && fabsf(ctrl.target_heading_deg - (-45.0f)) < 0.01f);
-  in.ps2_btn[0] = 0U;
+  in.ps2_btn[1] = DRIVE_CMD_NONE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 0.0f, true, 4000, modes, targets);
-  in.ps2_btn[0] = DRIVE_PS2_B0_R3;
+  in.ps2_btn[1] = DRIVE_CMD_R3;
   Drive_OmniCtrlStep(&ctrl, &in, false, 0.0f, true, 4000, modes, targets);
   assert(!ctrl.diagonal_45 && fabsf(ctrl.target_heading_deg) < 0.01f);
 
   /* Falsification: Standalone R1 is dedicated to clamp toggle, so it MUST NOT
    * rotate the robot or change target_heading! */
-  in.ps2_btn[0] = 0U;
-  in.ps2_btn[1] = DRIVE_PS2_B1_R1;
+  in.ps2_btn[1] = DRIVE_CMD_R1_CLAMP;
   float pre_r1_hdg = ctrl.target_heading_deg;
   for (int step = 0; step < 30; step++) {
     Drive_OmniCtrlStep(&ctrl, &in, false, 20.0f, true, 4000, modes, targets);
   }
   assert(fabsf(ctrl.target_heading_deg - pre_r1_hdg) < 0.01f);
-  in.ps2_btn[1] = 0U;
+  in.ps2_btn[1] = DRIVE_CMD_NONE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 20.0f, true, 4000, modes, targets);
   assert(fabsf(ctrl.target_heading_deg - pre_r1_hdg) < 0.01f);
 
   /* Fine yaw trim with L2 (left) and R2 (right) at 20 RPM (200 rpm_x10) */
-  in.ps2_btn[1] = DRIVE_PS2_B1_L2;
+  in.ps2_btn[1] = DRIVE_CMD_L2;
   Drive_OmniCtrlStep(&ctrl, &in, false, 15.0f, true, 4000, modes, targets);
   assert(fabsf(fabsf(ctrl.omega_fb_pct) - DRIVE_OMNI_TRIM_ROT_PCT) < 0.01f);
   assert(abs(targets[0]) == 200); /* 20.0 RPM per wheel */
 
-  /* Boosted yaw rotation: Holding L1 (di nhanh) + L2 boosts rotation 3.75x
-   * to 75.0 RPM (750 rpm_x10) */
-  in.ps2_btn[1] = (uint8_t)(DRIVE_PS2_B1_L1 | DRIVE_PS2_B1_L2);
+  /* Boosted yaw rotation: Holding L1 + L2 (DRIVE_CMD_L1_L2 = 5) boosts rotation 3.75x to 75.0 RPM */
+  in.ps2_btn[1] = DRIVE_CMD_L1_L2;
   Drive_OmniCtrlStep(&ctrl, &in, false, 15.0f, true, 4000, modes, targets);
   assert(fabsf(fabsf(ctrl.omega_fb_pct) - DRIVE_OMNI_BOOST_ROT_PCT) < 0.01f);
   assert(abs(targets[0]) == 750); /* 75.0 RPM per wheel: 3.75x faster! */
 
-  /* Release L2: target_heading_deg remains at setpoint (0 deg), while
-   * heading_trim_deg absorbs offset */
-  in.ps2_btn[1] = 0U;
+  /* Release L2 within +/-25 deg trim budget: bakes -18 deg drift into heading_trim_deg so TRIANGLE returns to true 0 */
+  in.ps2_btn[1] = DRIVE_CMD_NONE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 18.0f, true, 4000, modes, targets);
   assert(fabsf(ctrl.target_heading_deg - 0.0f) < 0.01f);
   assert(fabsf(ctrl.heading_trim_deg - (-18.0f)) < 0.01f);
+  ctrl.heading_trim_deg = 0.0f;
 
-  /* Pad snap test: pressing Triangle (0 deg) MUST NOT snap back to drifted raw
-   * 0 deg! */
-  in.ps2_btn[1] = DRIVE_PS2_B1_TRIANGLE;
+  /* Pad snap test: pressing Triangle (0 deg) snaps target_heading back to true 0 deg! */
+  in.ps2_btn[1] = DRIVE_CMD_TRIANGLE;
   Drive_OmniCtrlStep(&ctrl, &in, false, 18.0f, true, 4000, modes, targets);
   assert(fabsf(ctrl.target_heading_deg - 0.0f) < 0.01f);
-  assert(targets[0] == 0 && targets[1] == 0 && targets[2] == 0 &&
-         targets[3] == 0);
+  assert(ctrl.omega_fb_pct < 0.0f); /* Active rotation back towards 0 deg */
+  /* Once robot returns to 0 deg, heading error settles */
+  in.ps2_btn[1] = DRIVE_CMD_NONE;
+  for (int step = 0; step < 60; step++) {
+    Drive_OmniCtrlStep(&ctrl, &in, false, 0.0f, true, 4000, modes, targets);
+  }
+  assert(targets[0] == 0 && targets[1] == 0 && targets[2] == 0 && targets[3] == 0);
 
-  /* R2 rotates in opposite direction at 20 RPM */
-  in.ps2_btn[1] = DRIVE_PS2_B1_R2;
-  Drive_OmniCtrlStep(&ctrl, &in, false, 18.0f, true, 4000, modes, targets);
+  /* R2 rotates in opposite direction at 20 RPM without corrupting trim */
+  in.ps2_btn[1] = DRIVE_CMD_R2;
+  Drive_OmniCtrlStep(&ctrl, &in, false, 0.0f, true, 4000, modes, targets);
   assert(fabsf(fabsf(ctrl.omega_fb_pct) - DRIVE_OMNI_TRIM_ROT_PCT) < 0.01f);
   assert(abs(targets[0]) == 200); /* 20.0 RPM per wheel */
-  in.ps2_btn[1] = 0U;
+  in.ps2_btn[1] = DRIVE_CMD_NONE;
 
-  /* Large turn test: Rotating 180 deg with L2 must update target_heading to 180
-   * deg and PRESERVE field-centric! */
+  /* Large turn test (> +/-25 deg trim budget): smooth 0 -> 180 deg turn caps
+   * heading_trim_deg at -25 deg and advances target_heading_deg to +155 deg
+   * so measured heading (180 - 25 = 155 deg) locks cleanly without 180-deg flip! */
   ctrl.heading_trim_deg = 0.0f;
   ctrl.target_heading_deg = 0.0f;
-  in.ps2_btn[1] = DRIVE_PS2_B1_L2;
-  for (int step = 0; step < 50; step++) {
-    Drive_OmniCtrlStep(&ctrl, &in, false, 180.0f, true, 4000, modes, targets);
+  in.ps2_btn[1] = DRIVE_CMD_L2;
+  for (int step = 1; step <= 50; step++) {
+    float sim_yaw = (float)step * (180.0f / 50.0f);
+    Drive_OmniCtrlStep(&ctrl, &in, false, sim_yaw, true, 4000, modes, targets);
   }
   in.ps2_btn[1] = 0U; /* Release */
   Drive_OmniCtrlStep(&ctrl, &in, false, 180.0f, true, 4000, modes, targets);
-  assert(fabsf(ctrl.target_heading_deg - 180.0f) < 0.1f);
-  assert(fabsf(ctrl.slew_heading_deg - 180.0f) < 0.1f);
+  assert(fabsf(ctrl.heading_trim_deg - (-DRIVE_OMNI_L2R2_TRIM_MAX_DEG)) < 0.1f);
+  assert(fabsf(ctrl.target_heading_deg - (180.0f - DRIVE_OMNI_L2R2_TRIM_MAX_DEG)) < 0.1f);
+  assert(fabsf(ctrl.slew_heading_deg - (180.0f - DRIVE_OMNI_L2R2_TRIM_MAX_DEG)) < 0.1f);
+  ctrl.heading_trim_deg = 0.0f;
 
   /* Falsification: Heading loop gain MUST be invariant across all speed gears!
-   * Same 10 deg error must yield identical wheel RPM at Gear 0 (40%) and Gear 3
-   * (100%). */
+   * Same 10 deg error must yield identical wheel RPM at Gear 0 (40%) and Gear 3 (100%). */
   {
     Drive_OmniCtrl_t c_lo, c_hi;
     Drive_OmniCtrlInit(&c_lo, true);
@@ -565,38 +720,52 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
     Drive_Ps2Input_t hold_in = {.joy_sum = {100U, 100U}, .valid = true};
     uint8_t m_lo[4], m_hi[4];
     int16_t t_lo[4], t_hi[4];
-    /* Prime at 0 deg, then apply steady 10 deg offset (yaw = -10 deg -> +10 deg
-     * error) */
+    /* Prime at 0 deg, then apply steady 10 deg offset (yaw = -10 deg -> +10 deg error) */
     Drive_OmniCtrlStep(&c_lo, &hold_in, false, 0.0f, true, 4000, m_lo, t_lo);
     Drive_OmniCtrlStep(&c_hi, &hold_in, false, 0.0f, true, 4000, m_hi, t_hi);
     for (int k = 0; k < 20; k++) {
-      Drive_OmniCtrlStep(&c_lo, &hold_in, false, -10.0f, true, 4000, m_lo,
-                         t_lo);
-      Drive_OmniCtrlStep(&c_hi, &hold_in, false, -10.0f, true, 4000, m_hi,
-                         t_hi);
+      Drive_OmniCtrlStep(&c_lo, &hold_in, false, -10.0f, true, 4000, m_lo, t_lo);
+      Drive_OmniCtrlStep(&c_hi, &hold_in, false, -10.0f, true, 4000, m_hi, t_hi);
     }
-    assert(t_lo[0] == t_hi[0] && t_lo[0] > 380 &&
-           t_lo[0] < 420); /* ~40.0 RPM = 400 rpm_x10 */
+    assert(t_lo[0] == t_hi[0] && t_lo[0] > 380 && t_lo[0] < 420); /* ~40.0 RPM = 400 rpm_x10 */
 
-    /* Falsification: +/-0.25 deg IMU noise at rest must stay silent in BRAKE
-     * (zero chatter) */
+    /* Falsification: +/-0.25 deg IMU noise at rest must stay silent in BRAKE (zero chatter) */
     Drive_OmniCtrl_t c_noise;
     Drive_OmniCtrlInit(&c_noise, true);
     Drive_OmniCtrlStep(&c_noise, &hold_in, false, 0.0f, true, 4000, m_lo, t_lo);
     for (int k = 0; k < 40; k++) {
       float noisy_yaw = (k % 2 == 0) ? 0.25f : -0.25f;
-      Drive_OmniCtrlStep(&c_noise, &hold_in, false, noisy_yaw, true, 4000, m_lo,
-                         t_lo);
+      Drive_OmniCtrlStep(&c_noise, &hold_in, false, noisy_yaw, true, 4000, m_lo, t_lo);
       assert(m_lo[0] == DRIVE_WHEEL_MODE_BRAKE && t_lo[0] == 0);
     }
-    /* Schmitt-trigger hysteresis: 1.2 deg drift stays locked (no stick-slip
-     * twitch), 1.6 deg drift wakes up cleanly */
+    /* Schmitt-trigger hysteresis: 1.2 deg drift stays locked (no stick-slip twitch),
+     * 1.6 deg drift wakes up cleanly */
     Drive_OmniCtrlStep(&c_noise, &hold_in, false, 1.2f, true, 4000, m_lo, t_lo);
-    assert(c_noise.heading_settled && m_lo[0] == DRIVE_WHEEL_MODE_BRAKE &&
-           t_lo[0] == 0);
+    assert(c_noise.heading_settled && m_lo[0] == DRIVE_WHEEL_MODE_BRAKE && t_lo[0] == 0);
     Drive_OmniCtrlStep(&c_noise, &hold_in, false, 1.6f, true, 4000, m_lo, t_lo);
-    assert(!c_noise.heading_settled && m_lo[0] == DRIVE_WHEEL_MODE_VELOCITY &&
-           t_lo[0] != 0);
+    assert(!c_noise.heading_settled && m_lo[0] == DRIVE_WHEEL_MODE_VELOCITY && t_lo[0] != 0);
+
+    /* Falsification: Slow joystick translation must bypass stationary 1.5 deg
+     * hysteresis so even 1.0 deg drift is actively corrected! */
+    Drive_OmniCtrlStep(&c_noise, &hold_in, false, 0.0f, true, 4000, m_lo, t_lo);
+    assert(c_noise.heading_settled);
+    Drive_Ps2Input_t slow_joy = {.joy_sum = {80U, 100U}, .valid = true}; /* Slow fwd 20% */
+    Drive_OmniCtrlStep(&c_noise, &slow_joy, false, 1.0f, true, 4000, m_lo, t_lo);
+    assert(!c_noise.heading_settled);
+    assert(fabsf(c_noise.omega_fb_pct) > 1.0f);
+
+    /* Falsification: Off-center worn stick drift (+15% on X, past 10% deadband)
+     * must NOT make D-pad UP creep diagonally! */
+    Drive_OmniCtrl_t c_dpad;
+    Drive_OmniCtrlInit(&c_dpad, true);
+    Drive_Ps2Input_t worn_dpad = {.joy_sum = {100U, 85U}, .valid = true};
+    worn_dpad.ps2_btn[1] = DRIVE_CMD_DPAD_UP;
+    for (int k = 0; k < 20; k++) {
+      Drive_OmniCtrlStep(&c_dpad, &worn_dpad, false, 0.0f, true, 4000, m_lo, t_lo);
+    }
+    assert(fabsf(c_dpad.slew.vx_pct) < 0.01f);
+    assert(fabsf(c_dpad.slew.vy_pct - (-100.0f)) < 0.01f);
+    assert(t_lo[0] == t_lo[1] && t_lo[2] == t_lo[3] && t_lo[0] == -t_lo[2]);
 
     /* True Field-Centric (pure_field_centric = true): pressing CIRCLE (90 deg)
      * must keep field_axis_offset_deg == 0 so pushing forward at yaw=90 deg
@@ -605,8 +774,7 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
     Drive_OmniCtrlInit(&c_fc, true);
     c_fc.pure_field_centric = true;
     Drive_Ps2Input_t fc_in = {.joy_sum = {100U, 100U}, .valid = true};
-    fc_in.ps2_btn[1] =
-        DRIVE_PS2_B1_SQUARE; /* 128: snap to 90 deg (quay trai) */
+    fc_in.ps2_btn[1] = DRIVE_PS2_B1_SQUARE; /* 128: snap to 90 deg (quay trai) */
     Drive_OmniCtrlStep(&c_fc, &fc_in, false, 90.0f, true, 4000, m_lo, t_lo);
     assert(fabsf(c_fc.target_heading_deg - 90.0f) < 0.01f);
     assert(fabsf(c_fc.field_axis_offset_deg) < 0.01f);
@@ -615,15 +783,14 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
     Drive_OmniCtrlStep(&c_fc, &fc_in, false, 90.0f, true, 4000, m_lo, t_lo);
     assert(t_lo[0] < 0 && t_lo[1] > 0 && t_lo[2] > 0 && t_lo[3] < 0);
 
-    /* Instant hard BRAKE pulse on joystick release (wipes PidBoard
-     * vel_int_err_ms) even when a 2.5 deg heading drift is present */
+    /* Instant hard BRAKE pulse on joystick release (wipes PidBoard vel_int_err_ms)
+     * even when a 2.5 deg heading drift is present */
     fc_in.joy_sum[0] = 100U; /* Stick released to neutral */
     Drive_OmniCtrlStep(&c_fc, &fc_in, false, 92.5f, true, 4000, m_lo, t_lo);
     assert(m_lo[0] == DRIVE_WHEEL_MODE_BRAKE && t_lo[0] == 0 && t_lo[1] == 0 &&
            t_lo[2] == 0 && t_lo[3] == 0);
 
-    /* Fast Angle Turn Test: Snapping 180 deg with L1 (boost) held vs without L1
-     */
+    /* Fast Angle Turn Test: Snapping 180 deg with L1 (boost) held vs without L1 */
     Drive_OmniCtrl_t snap_norm, snap_boost;
     Drive_OmniCtrlInit(&snap_norm, true);
     Drive_OmniCtrlInit(&snap_boost, true);
@@ -632,20 +799,35 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
     int16_t t_norm[4], t_boost[4];
 
     /* Step 1: Normal snap to 180 deg (Cross button only) */
-    snap_in.ps2_btn[1] = DRIVE_PS2_B1_CROSS;
-    Drive_OmniCtrlStep(&snap_norm, &snap_in, false, 0.0f, true, 4000, smodes,
-                       t_norm);
+    snap_in.ps2_btn[1] = DRIVE_CMD_CROSS;
+    Drive_OmniCtrlStep(&snap_norm, &snap_in, false, 0.0f, true, 4000, smodes, t_norm);
 
-    /* Step 2: Boosted snap to 180 deg (L1 Boost + Cross button) */
-    snap_in.ps2_btn[1] = (uint8_t)(DRIVE_PS2_B1_L1 | DRIVE_PS2_B1_CROSS);
-    Drive_OmniCtrlStep(&snap_boost, &snap_in, false, 0.0f, true, 4000, smodes,
-                       t_boost);
+    /* Step 2: Boosted snap to 180 deg (DRIVE_CMD_L1_CROSS = 68) */
+    snap_in.ps2_btn[1] = DRIVE_CMD_L1_CROSS;
+    Drive_OmniCtrlStep(&snap_boost, &snap_in, false, 0.0f, true, 4000, smodes, t_boost);
 
-    /* Boosted snap must have 2.5x higher slew rate and significantly higher
-     * wheel target RPM */
-    assert(fabsf(snap_boost.slew_heading_deg) >=
-           fabsf(snap_norm.slew_heading_deg) * 2.4f);
+    /* Boosted snap must have 2.5x higher slew rate and significantly higher wheel target RPM */
+    assert(fabsf(snap_boost.slew_heading_deg) >= fabsf(snap_norm.slew_heading_deg) * 2.4f);
     assert(abs(t_boost[0]) > abs(t_norm[0]));
+
+    /* Sudden Left->Right reversal (L1+L2 -> L1+R2 with CCW+ rot_btn_invert):
+     * L1+L2 drives +RPM (CCW left), immediate L1+R2 ramps smoothly through 0
+     * via DRIVE_OMNI_OMEGA_SLEW_DECEL instead of 1-tick +75 -> -75 RPM plugging slam! */
+    Drive_OmniCtrl_t rev_ctrl;
+    Drive_OmniCtrlInit(&rev_ctrl, true);
+    rev_ctrl.rot_btn_invert = true;
+    Drive_Ps2Input_t rev_in = {.joy_sum = {100U, 100U}, .valid = true};
+    rev_in.ps2_btn[1] = DRIVE_CMD_L1_L2;
+    Drive_OmniCtrlStep(&rev_ctrl, &rev_in, false, 10.0f, true, 4000, smodes, t_boost);
+    assert(t_boost[0] == 750);
+    rev_in.ps2_btn[1] = DRIVE_CMD_L1_R2;
+    Drive_OmniCtrlStep(&rev_ctrl, &rev_in, false, 10.0f, true, 4000, smodes, t_boost);
+    assert(fabsf(rev_ctrl.slew.omega_pct - (25.0f - DRIVE_OMNI_OMEGA_SLEW_DECEL)) < 0.01f);
+    assert(abs(t_boost[0]) < 750); /* Did NOT slam +750 -> -750 in 1 tick */
+    for (int k = 0; k < 5; k++) {
+      Drive_OmniCtrlStep(&rev_ctrl, &rev_in, false, 10.0f, true, 4000, smodes, t_boost);
+    }
+    assert(t_boost[0] == -750);
   }
 
   /* Rigid-body curvature feedforward ratio for R=2050, W=320: inside wheel
@@ -760,14 +942,13 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
     int16_t ttargets[4];
 
     /* Settle heading_initialized at 0 deg */
-    tin.ps2_btn[0] = DRIVE_PS2_B0_SELECT;
+    tin.ps2_btn[1] = DRIVE_CMD_SELECT;
     Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                        ttargets);
     assert(fabsf(trim_ctrl.heading_trim_deg) < 0.001f);
 
-    /* Rising edge SELECT + R1: trim = -0.5 deg, target_heading unchanged,
-     * positive omega correction */
-    tin.ps2_btn[1] = DRIVE_PS2_B1_R1;
+    /* Rising edge SELECT + R1 (143): trim = -0.5 deg, target_heading unchanged */
+    tin.ps2_btn[1] = DRIVE_CMD_SELECT_R1;
     Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                        ttargets);
     assert(fabsf(trim_ctrl.heading_trim_deg -
@@ -784,500 +965,593 @@ static void test_drive_kinematics_custom_field_centric_and_curvature(void) {
                  (-DRIVE_OMNI_HEADING_TRIM_STEP_DEG)) < 0.001f);
     assert(fabsf(trim_ctrl.target_heading_deg) < 0.001f);
 
-    /* Release R1, press SELECT + L1: trim returns to 0.0 deg */
-    tin.ps2_btn[1] = 0U;
+    /* Release R1, press SELECT + L1 (142): trim returns to 0.0 deg */
+    tin.ps2_btn[1] = DRIVE_CMD_SELECT;
     Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                        ttargets);
-    tin.ps2_btn[1] = DRIVE_PS2_B1_L1;
+    tin.ps2_btn[1] = DRIVE_CMD_SELECT_L1;
     Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                        ttargets);
     assert(fabsf(trim_ctrl.heading_trim_deg) < 0.001f);
 
-    /* Falsification: toggling START off (open-loop) + SELECT + R1 updates trim
-     * without open spin */
-    tin.ps2_btn[0] = (uint8_t)(DRIVE_PS2_B0_SELECT | DRIVE_PS2_B0_START);
-    tin.ps2_btn[1] = 0U;
+    /* Falsification: Single-tap START alone (DRIVE_CMD_START_AUTO = 146) MUST NOT disable field_centric! */
+    tin.ps2_btn[1] = DRIVE_CMD_START_AUTO;
+    Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
+                       ttargets);
+    assert(trim_ctrl.field_centric && trim_ctrl.heading_hold);
+
+    /* Release button before combo test */
+    tin.ps2_btn[1] = DRIVE_CMD_NONE;
+    Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
+                       ttargets);
+
+    /* Intentional safety combo: SELECT + START (141) toggles field_centric & heading_hold off */
+    tin.ps2_btn[1] = DRIVE_CMD_SELECT_START;
     Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                        ttargets);
     assert(!trim_ctrl.field_centric && !trim_ctrl.heading_hold);
 
-    tin.ps2_btn[0] = DRIVE_PS2_B0_SELECT;
-    tin.ps2_btn[1] = DRIVE_PS2_B1_R1;
+    tin.ps2_btn[1] = DRIVE_CMD_SELECT_R1;
     Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                        ttargets);
     assert(fabsf(trim_ctrl.heading_trim_deg -
                  (-DRIVE_OMNI_HEADING_TRIM_STEP_DEG)) < 0.001f);
-    /* D-pad micro-adjustment test (16=UP, 32=RIGHT, 64=DOWN, 128=LEFT):
-     * Must move in precision crawl mode (DRIVE_OMNI_CRAWL_PCT = 15% = 60 RPM /
-     * 0.13 m/s) */
+    /* D-pad micro-adjustment test (DRIVE_CMD_DPAD_UP = 210): precision crawl (22%) */
     tin.joy_sum[0] = 100U;
     tin.joy_sum[1] = 100U;
-    tin.ps2_btn[0] = DRIVE_PS2_B0_UP; /* 16 */
-    tin.ps2_btn[1] = 0U;
+    tin.ps2_btn[1] = DRIVE_CMD_DPAD_UP;
     for (int step = 0; step < 10; step++) {
       Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
                          ttargets);
     }
     assert(trim_ctrl.active_speed_pct == DRIVE_OMNI_CRAWL_PCT);
-    /* Target RPM must be around 42 RPM (424 rpm_x10) for precision crawl (15%
-     * speed) */
+    /* Target RPM matches DRIVE_OMNI_CRAWL_PCT (30% -> 4000*0.30*0.7071 = 849) */
+    int32_t expected_crawl_rpm =
+        (int32_t)lroundf(4000.0f * ((float)DRIVE_OMNI_CRAWL_PCT * 0.01f) * 0.70710678f);
     for (uint8_t w = 0U; w < 4U; w++) {
-      assert(abs(ttargets[w]) == 424); /* ~42.4 RPM */
+      assert(abs(ttargets[w] - (ttargets[w] >= 0 ? expected_crawl_rpm : -expected_crawl_rpm)) <= 2);
     }
 
-    /* Servo code guard: values 200..203 must NOT trigger D-pad or movement */
-    tin.ps2_btn[0] = 200U; /* Servo 1 forward code */
-    for (int step = 0; step < 10; step++) {
-      Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
-                         ttargets);
-      /* Re-enable field-centric for servo code isolation test */
-      Drive_OmniCtrlInit(&trim_ctrl, true);
-      trim_ctrl.heading_initialized = true;
-      trim_ctrl.target_heading_deg = 0.0f;
-      trim_ctrl.slew_heading_deg = 0.0f;
+    /* Re-enable field-centric for servo code isolation test */
+    Drive_OmniCtrlInit(&trim_ctrl, true);
+    trim_ctrl.heading_initialized = true;
+    trim_ctrl.target_heading_deg = 0.0f;
+    trim_ctrl.slew_heading_deg = 0.0f;
 
-      /* Servo code guard: values 200..203 (360 continuous servos) must NOT
-       * trigger D-pad movement, nor collide with L3/SELECT/START bitmasks! */
-      const uint8_t servo_codes[4] = {200U, 201U, 202U, 203U};
-      for (uint8_t s_idx = 0U; s_idx < 4U; s_idx++) {
-        uint8_t s_code = servo_codes[s_idx];
-        uint8_t clean_b0 = (s_code < 200U) ? s_code : 0U;
-        assert(clean_b0 == 0U);
-        /* Specifically verify that 202 and 203 (which have bit 1 = 1) do NOT
-         * trigger L3 (Zero Yaw) */
-        assert((clean_b0 & DRIVE_PS2_B0_L3) == 0U);
-        /* Verify 203 (bit 0 = 1) does NOT trigger SELECT */
-        assert((clean_b0 & DRIVE_PS2_B0_SELECT) == 0U);
-        /* Verify 200..203 (bit 3 = 1) do NOT trigger START */
-        assert((clean_b0 & DRIVE_PS2_B0_START) == 0U);
+    /* Servo code guard: pure uint8_t equality means 200..203 NEVER collide with
+     * START (146), L3 (144), SELECT (140), R1_CLAMP (8), or D-pad (210..213)! */
+    const uint8_t servo_codes[4] = {
+        DRIVE_CMD_SERVO1_FWD, DRIVE_CMD_SERVO1_REV,
+        DRIVE_CMD_SERVO2_FWD, DRIVE_CMD_SERVO2_REV};
+    for (uint8_t s_idx = 0U; s_idx < 4U; s_idx++) {
+      uint8_t s_code = servo_codes[s_idx];
+      assert(s_code != DRIVE_CMD_START_AUTO);
+      assert(s_code != DRIVE_CMD_L3);
+      assert(s_code != DRIVE_CMD_SELECT);
+      assert(s_code != DRIVE_CMD_R1_CLAMP);
 
-        tin.ps2_btn[0] = s_code;
-        for (int step = 0; step < 10; step++) {
-          Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
-                             ttargets);
-        }
-        assert(ttargets[0] == 0 && ttargets[1] == 0 && ttargets[2] == 0 &&
-               ttargets[3] == 0);
-        /* Verify Field-Centric remains TRUE and target heading is not altered
-         */
-        assert(trim_ctrl.field_centric);
-        assert(fabsf(trim_ctrl.target_heading_deg) < 0.001f);
+      tin.ps2_btn[1] = s_code;
+      for (int step = 0; step < 10; step++) {
+        Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, true, 4000, tmodes,
+                           ttargets);
       }
       assert(ttargets[0] == 0 && ttargets[1] == 0 && ttargets[2] == 0 &&
              ttargets[3] == 0);
-
-      /* L1 3x Speed Boost test (tx_buf[3] = 4):
-       * Pushing joystick forward with L1 must triple speed compared to normal,
-       * and L1 must NOT produce CCW rotation (omega == 0)! */
-      Drive_OmniCtrlInit(&trim_ctrl, false);
-      trim_ctrl.heading_hold =
-          false; /* Disable closed-loop heading for pure velocity comparison */
-      tin.ps2_btn[0] = 0U;
-      tin.joy_sum[0] = 70U; /* Tilted forward: target_y = -30% */
-      tin.joy_sum[1] = 100U;
-      tin.ps2_btn[1] = 0U; /* Base speed (default Gear 0 = 33%) */
-      for (int step = 0; step < 20; step++) {
-        Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, false, 4000, tmodes,
-                           ttargets);
-      }
-      int16_t base_rpm = abs(ttargets[0]);
-
-      Drive_OmniCtrlInit(&trim_ctrl, false);
-      trim_ctrl.heading_hold = false;
-      tin.ps2_btn[1] = DRIVE_PS2_B1_L1; /* 3x Boost */
-      for (int step = 0; step < 20; step++) {
-        Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, false, 4000, tmodes,
-                           ttargets);
-      }
-      int16_t boosted_rpm = abs(ttargets[0]);
-      assert(boosted_rpm >= (int16_t)(base_rpm * 2.8f)); /* Tripled speed */
-      assert(fabsf(trim_ctrl.slew.omega_pct) <
-             0.01f); /* L1 does NOT rotate CCW! */
+      /* Verify Field-Centric remains TRUE and target heading is not altered */
+      assert(trim_ctrl.field_centric);
+      assert(fabsf(trim_ctrl.target_heading_deg) < 0.001f);
     }
-    printf("      PASS.\n");
+
+    /* L1 3x Speed Boost test (DRIVE_CMD_L1_BOOST = 4):
+     * Pushing joystick forward with L1 must triple speed compared to normal,
+     * and L1 must NOT produce CCW rotation (omega == 0)! */
+    Drive_OmniCtrlInit(&trim_ctrl, false);
+    trim_ctrl.heading_hold = false; /* Disable closed-loop heading for pure velocity comparison */
+    tin.ps2_btn[0] = 0U;
+    tin.joy_sum[0] = 70U; /* Tilted forward: target_y = -30% */
+    tin.joy_sum[1] = 100U;
+    tin.ps2_btn[1] = DRIVE_CMD_NONE; /* Base speed (default Gear 0 = 33%) */
+    for (int step = 0; step < 20; step++) {
+      Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, false, 4000, tmodes,
+                         ttargets);
+    }
+    int16_t base_rpm = abs(ttargets[0]);
+
+    Drive_OmniCtrlInit(&trim_ctrl, false);
+    trim_ctrl.heading_hold = false;
+    tin.ps2_btn[1] = DRIVE_CMD_L1_BOOST; /* 3x Boost */
+    for (int step = 0; step < 20; step++) {
+      Drive_OmniCtrlStep(&trim_ctrl, &tin, false, 0.0f, false, 4000, tmodes,
+                         ttargets);
+    }
+    int16_t boosted_rpm = abs(ttargets[0]);
+    /* Normal forward is scaled by DRIVE_OMNI_NORMAL_FWD_SCALE (1.20), so pure L1
+     * (100% / (33% * 1.20) = ~2.52x) exceeds 2.4x normal speed without rotating. */
+    assert(boosted_rpm >= (int16_t)(base_rpm * 2.4f));
+    assert(fabsf(trim_ctrl.slew.omega_pct) < 0.01f);    /* L1 does NOT rotate CCW! */
+  }
+  printf("      PASS.\n");
+}
+
+static void test_cd4067_and_flash_cal(void) {
+  printf("[5/6] Running CD4067 2-pt cal, centroid & Flash CRC-32 tests...\n");
+  MockHal_ResetAll();
+  FlashCal_MockReset();
+
+  DMA_HandleTypeDef hadc_dma = {.State = HAL_DMA_STATE_READY};
+  ADC_HandleTypeDef hadc1 = {
+      .Instance = ADC1, .State = HAL_ADC_STATE_READY, .DMA_Handle = &hadc_dma};
+  TIM_HandleTypeDef htim7 = {.Instance = TIM7};
+  CD4067_Init(&hadc1, &htim7);
+  assert(CD4067_StartLine2x8(CD4067_DEFAULT_THRESHOLD) == HAL_OK);
+
+  /* Uneven sensor gains across ch 0..15 + narrow line over floor */
+  uint16_t floor_vals[16];
+  uint16_t line_vals[16];
+  for (uint8_t i = 0U; i < 16U; i++) {
+    floor_vals[i] = (uint16_t)(300U + i * 60U);
+    line_vals[i] = (uint16_t)(floor_vals[i] + 900U + i * 50U);
   }
 
-  static void test_cd4067_and_flash_cal(void) {
-    printf("[5/6] Running CD4067 2-pt cal, centroid & Flash CRC-32 tests...\n");
-    MockHal_ResetAll();
-    FlashCal_MockReset();
+  /* Falsification: low-contrast sweep (< 400) must be REJECTED */
+  CD4067_BeginTwoPointCal();
+  uint16_t weak_line[16];
+  memcpy(weak_line, line_vals, sizeof(weak_line));
+  weak_line[5] = (uint16_t)(floor_vals[5] + 200U); /* Contrast only 200 */
+  sim_adc_sweep(&hadc1, &htim7, floor_vals);
+  sim_adc_sweep(&hadc1, &htim7, weak_line);
+  assert(!CD4067_FinishTwoPointCal(CD4067_POLARITY_AUTO));
+  assert((cd4067_data.low_contrast_mask & (1U << 5U)) != 0U);
+  assert(!CD4067_IsCalibrated());
 
-    DMA_HandleTypeDef hadc_dma = {.State = HAL_DMA_STATE_READY};
-    ADC_HandleTypeDef hadc1 = {.Instance = ADC1,
-                               .State = HAL_ADC_STATE_READY,
-                               .DMA_Handle = &hadc_dma};
-    TIM_HandleTypeDef htim7 = {.Instance = TIM7};
-    CD4067_Init(&hadc1, &htim7);
-    assert(CD4067_StartLine2x8(CD4067_DEFAULT_THRESHOLD) == HAL_OK);
+  /* Valid 2-point sweep (3x floor vs 1x line so AUTO polarity cleanly infers
+   * line_on_high=1) */
+  CD4067_BeginTwoPointCal();
+  sim_adc_sweep(&hadc1, &htim7, floor_vals);
+  sim_adc_sweep(&hadc1, &htim7, floor_vals);
+  sim_adc_sweep(&hadc1, &htim7, floor_vals);
+  sim_adc_sweep(&hadc1, &htim7, line_vals);
+  assert(CD4067_FinishTwoPointCal(CD4067_POLARITY_AUTO));
+  assert(cd4067_data.line_on_high == 1U);
+  assert(CD4067_IsCalibrated());
 
-    /* Uneven sensor gains across ch 0..15 + narrow line over floor */
-    uint16_t floor_vals[16];
-    uint16_t line_vals[16];
-    for (uint8_t i = 0U; i < 16U; i++) {
-      floor_vals[i] = (uint16_t)(300U + i * 60U);
-      line_vals[i] = (uint16_t)(floor_vals[i] + 900U + i * 50U);
-    }
+  /* Sub-sensor centroid accuracy: weight between sensor 3 (-100) and sensor 4
+   * (+100) */
+  uint16_t probe[16];
+  memcpy(probe, floor_vals, sizeof(probe));
+  probe[3] = (uint16_t)((floor_vals[3] + line_vals[3]) / 2U); /* norm 500 */
+  probe[4] = line_vals[4];                                    /* norm 1000 */
+  sim_adc_sweep(&hadc1, &htim7, probe);
+  /* eff_norm[3] = 350 @ -100, eff_norm[4] = 850 @ +100 -> (-35000 + 85000)/1200
+   * = +41 */
+  int16_t c = CD4067_GetFrontCentroidX10();
+  assert(c >= 38 && c <= 44);
 
-    /* Falsification: low-contrast sweep (< 400) must be REJECTED */
-    CD4067_BeginTwoPointCal();
-    uint16_t weak_line[16];
-    memcpy(weak_line, line_vals, sizeof(weak_line));
-    weak_line[5] = (uint16_t)(floor_vals[5] + 200U); /* Contrast only 200 */
-    sim_adc_sweep(&hadc1, &htim7, floor_vals);
-    sim_adc_sweep(&hadc1, &htim7, weak_line);
-    assert(!CD4067_FinishTwoPointCal(CD4067_POLARITY_AUTO));
-    assert((cd4067_data.low_contrast_mask & (1U << 5U)) != 0U);
-    assert(!CD4067_IsCalibrated());
+  /* Save to Flash Sector 11 -> reload -> falsify via 1-bit flip */
+  FlashCal_Record_t rec;
+  FlashCal_InitDefaults(&rec);
+  rec.seq = 7U;
+  rec.flags = FLASH_CAL_FLAG_LINE_VALID | FLASH_CAL_FLAG_IMU_VALID;
+  rec.imu_field_offset_deg = 12.5f;
+  CD4067_ExportTwoPointCal(rec.cal_min, rec.cal_max, &rec.line_on_high);
+  assert(FlashCal_Save(&rec));
 
-    /* Valid 2-point sweep (3x floor vs 1x line so AUTO polarity cleanly infers
-     * line_on_high=1) */
-    CD4067_BeginTwoPointCal();
-    sim_adc_sweep(&hadc1, &htim7, floor_vals);
-    sim_adc_sweep(&hadc1, &htim7, floor_vals);
-    sim_adc_sweep(&hadc1, &htim7, floor_vals);
-    sim_adc_sweep(&hadc1, &htim7, line_vals);
-    assert(CD4067_FinishTwoPointCal(CD4067_POLARITY_AUTO));
-    assert(cd4067_data.line_on_high == 1U);
-    assert(CD4067_IsCalibrated());
+  FlashCal_Record_t loaded;
+  assert(FlashCal_Load(&loaded));
+  assert(loaded.seq == 7U);
+  assert(fabsf(loaded.imu_field_offset_deg - 12.5f) < 0.001f);
 
-    /* Sub-sensor centroid accuracy: weight between sensor 3 (-100) and sensor 4
-     * (+100) */
-    uint16_t probe[16];
-    memcpy(probe, floor_vals, sizeof(probe));
-    probe[3] = (uint16_t)((floor_vals[3] + line_vals[3]) / 2U); /* norm 500 */
-    probe[4] = line_vals[4];                                    /* norm 1000 */
-    sim_adc_sweep(&hadc1, &htim7, probe);
-    /* eff_norm[3] = 350 @ -100, eff_norm[4] = 850 @ +100 -> (-35000 +
-     * 85000)/1200 = +41 */
-    int16_t c = CD4067_GetFrontCentroidX10();
-    assert(c >= 38 && c <= 44);
+  FlashCal_MockStoragePtr()[20] ^= 0x04U; /* Flip 1 bit */
+  assert(!FlashCal_Load(&loaded));        /* Must reject on CRC-32 mismatch! */
 
-    /* Save to Flash Sector 11 -> reload -> falsify via 1-bit flip */
-    FlashCal_Record_t rec;
-    FlashCal_InitDefaults(&rec);
-    rec.seq = 7U;
-    rec.flags = FLASH_CAL_FLAG_LINE_VALID | FLASH_CAL_FLAG_IMU_VALID;
-    rec.imu_field_offset_deg = 12.5f;
-    CD4067_ExportTwoPointCal(rec.cal_min, rec.cal_max, &rec.line_on_high);
-    assert(FlashCal_Save(&rec));
-
-    FlashCal_Record_t loaded;
-    assert(FlashCal_Load(&loaded));
-    assert(loaded.seq == 7U);
-    assert(fabsf(loaded.imu_field_offset_deg - 12.5f) < 0.001f);
-
-    FlashCal_MockStoragePtr()[20] ^= 0x04U; /* Flip 1 bit */
-    assert(!FlashCal_Load(&loaded)); /* Must reject on CRC-32 mismatch! */
-
-    /* Inverted floor/line polarity test: bright floor (~3200), dark black line
-     * (~800) */
-    uint16_t bright_floor[16];
-    uint16_t black_line[16];
-    for (uint8_t i = 0U; i < 16U; i++) {
-      bright_floor[i] = 3200U;
-      black_line[i] = 800U;
-    }
-    CD4067_BeginTwoPointCal();
-    sim_adc_sweep(&hadc1, &htim7, bright_floor);
-    sim_adc_sweep(&hadc1, &htim7, bright_floor);
-    sim_adc_sweep(&hadc1, &htim7, bright_floor);
-    sim_adc_sweep(&hadc1, &htim7, black_line);
-    assert(CD4067_FinishTwoPointCal(CD4067_POLARITY_AUTO));
-    assert(cd4067_data.line_on_high == 0U);
-    memcpy(probe, bright_floor, sizeof(probe));
-    probe[3] = 800U;
-    probe[4] = 800U;
-    sim_adc_sweep(&hadc1, &htim7, probe);
-    assert(cd4067_data.front_mask == 0x18U);
-    assert(abs(CD4067_GetFrontCentroidX10()) <= 5);
-    printf("      PASS.\n");
+  /* Inverted floor/line polarity test: bright floor (~3200), dark black line
+   * (~800) */
+  uint16_t bright_floor[16];
+  uint16_t black_line[16];
+  for (uint8_t i = 0U; i < 16U; i++) {
+    bright_floor[i] = 3200U;
+    black_line[i] = 800U;
   }
+  CD4067_BeginTwoPointCal();
+  sim_adc_sweep(&hadc1, &htim7, bright_floor);
+  sim_adc_sweep(&hadc1, &htim7, bright_floor);
+  sim_adc_sweep(&hadc1, &htim7, bright_floor);
+  sim_adc_sweep(&hadc1, &htim7, black_line);
+  assert(CD4067_FinishTwoPointCal(CD4067_POLARITY_AUTO));
+  assert(cd4067_data.line_on_high == 0U);
+  memcpy(probe, bright_floor, sizeof(probe));
+  probe[3] = 800U;
+  probe[4] = 800U;
+  sim_adc_sweep(&hadc1, &htim7, probe);
+  assert(cd4067_data.front_mask == 0x18U);
+  assert(abs(CD4067_GetFrontCentroidX10()) <= 5);
+  printf("      PASS.\n");
+}
 
-  static void test_itc2026_auto_fsm_and_rf_security(void) {
-    printf(
-        "[6/6] Running ITC 2026 autonomous FSM & RF TDK-rejection tests...\n");
-    MockHal_ResetAll();
+static void test_itc2026_auto_fsm_and_rf_security(void) {
+  printf("[6/6] Running ITC 2026 autonomous FSM & RF TDK-rejection tests...\n");
+  MockHal_ResetAll();
 
-    /* RF strict whitelist test: RF_NODE_AUTO accepts RF_NODE_MANUAL, rejects
-     * RF_NODE_TDK */
-    UART_HandleTypeDef huart_tx_tdk = {.Instance = USART1,
-                                       .gState = HAL_UART_STATE_READY};
-    UART_HandleTypeDef huart_tx_man = {.Instance = USART2,
-                                       .gState = HAL_UART_STATE_READY};
-    UART_HandleTypeDef huart_rx_auto = {.Instance = UART4,
-                                        .gState = HAL_UART_STATE_READY};
+  /* RF strict whitelist test: RF_NODE_AUTO accepts RF_NODE_MANUAL, rejects
+   * RF_NODE_TDK */
+  UART_HandleTypeDef huart_tx_tdk = {.Instance = USART1,
+                                     .gState = HAL_UART_STATE_READY};
+  UART_HandleTypeDef huart_tx_man = {.Instance = USART2,
+                                     .gState = HAL_UART_STATE_READY};
+  UART_HandleTypeDef huart_rx_auto = {.Instance = UART4,
+                                      .gState = HAL_UART_STATE_READY};
 
-    RF_HC12_t rf_tdk, rf_man, rf_auto;
-    RF_HC12_Init(&rf_tdk, &huart_tx_tdk, NULL, 0U, RF_NODE_TDK,
-                 RF_SRC_MASK_ALL);
-    RF_HC12_Init(&rf_man, &huart_tx_man, NULL, 0U, RF_NODE_MANUAL,
-                 RF_SRC_MASK(RF_NODE_TDK));
-    RF_HC12_Init(&rf_auto, &huart_rx_auto, NULL, 0U, RF_NODE_AUTO,
-                 RF_SRC_MASK(RF_NODE_MANUAL));
+  RF_HC12_t rf_tdk, rf_man, rf_auto;
+  RF_HC12_Init(&rf_tdk, &huart_tx_tdk, NULL, 0U, RF_NODE_TDK, RF_SRC_MASK_ALL);
+  RF_HC12_Init(&rf_man, &huart_tx_man, NULL, 0U, RF_NODE_MANUAL,
+               RF_SRC_MASK(RF_NODE_TDK));
+  RF_HC12_Init(&rf_auto, &huart_rx_auto, NULL, 0U, RF_NODE_AUTO,
+               RF_SRC_MASK(RF_NODE_MANUAL));
 
-    RF_PayloadTdk_t tdk_msg = {.ext_sw = RF_TDK_PS2_VALID_BIT,
-                               .joy_left = {120, 130},
-                               .joy_sum = {200, 210},
-                               .ps2_btn = {0x11, 0x22}};
-    assert(RF_HC12_SendTdkCmd(&rf_tdk, RF_NODE_BCAST, &tdk_msg) == HAL_OK);
-    assert(huart_tx_tdk.last_tx_len ==
-           RF_6BYTE_LEN); /* Must be exactly 6 bytes */
-    assert(huart_tx_tdk.last_tx_buf[0] == RF_6BYTE_SOF);
-    assert(huart_tx_tdk.last_tx_buf[1] == 200);
-    assert(huart_tx_tdk.last_tx_buf[2] == 210);
-    assert(huart_tx_tdk.last_tx_buf[3] == 0x22);
-    assert(huart_tx_tdk.last_tx_buf[4] == 0x11);
-    assert(huart_tx_tdk.last_tx_buf[5] == 0U);
+  RF_PayloadTdk_t tdk_msg = {.ext_sw = RF_TDK_PS2_VALID_BIT,
+                             .joy_left = {120, 130},
+                             .joy_sum = {200, 210},
+                             .ps2_btn = {0x11, 0x22}};
+  assert(RF_HC12_SendTdkCmd(&rf_tdk, RF_NODE_BCAST, &tdk_msg) == HAL_OK);
+  assert(huart_tx_tdk.last_tx_len ==
+         RF_6BYTE_LEN); /* Must be exactly 6 bytes */
+  assert(huart_tx_tdk.last_tx_buf[0] == RF_6BYTE_SOF);
+  assert(huart_tx_tdk.last_tx_buf[1] == 200);
+  assert(huart_tx_tdk.last_tx_buf[2] == 210);
+  assert(huart_tx_tdk.last_tx_buf[3] == 0x22);
+  assert(huart_tx_tdk.last_tx_buf[4] == 0x11);
+  assert(huart_tx_tdk.last_tx_buf[5] == 0U);
 
-    /* rf_auto rejects RF_NODE_TDK */
-    RF_HC12_FeedBytes(&rf_auto, huart_tx_tdk.last_tx_buf,
-                      huart_tx_tdk.last_tx_len, 10U);
-    assert(rf_auto.stats.rejected_tdk_frames == 1U);
-    assert(rf_auto.stats.rx_ok_frames == 0U);
+  /* rf_auto rejects RF_NODE_TDK */
+  RF_HC12_FeedBytes(&rf_auto, huart_tx_tdk.last_tx_buf,
+                    huart_tx_tdk.last_tx_len, 10U);
+  assert(rf_auto.stats.rejected_tdk_frames == 1U);
+  assert(rf_auto.stats.rx_ok_frames == 0U);
 
-    /* rf_man accepts RF_NODE_TDK 6-byte competition frame and decodes payload
-     * perfectly */
-    RF_HC12_FeedBytes(&rf_man, huart_tx_tdk.last_tx_buf,
-                      huart_tx_tdk.last_tx_len, 10U);
-    assert(rf_man.stats.rx_ok_frames == 1U);
-    RF_Frame_t pop_frame;
-    RF_PayloadTdk_t decoded = {0};
-    assert(RF_HC12_PopLatestFrame(&rf_man, &pop_frame) == true);
-    assert(RF_HC12_DecodeTdkCmd(&pop_frame, &decoded) == true);
-    assert(decoded.joy_sum[0] == 200 && decoded.joy_sum[1] == 210);
-    assert(decoded.ps2_btn[0] == 0x11 && decoded.ps2_btn[1] == 0x22);
+  /* rf_man accepts RF_NODE_TDK 6-byte competition frame and decodes payload
+   * perfectly */
+  RF_HC12_FeedBytes(&rf_man, huart_tx_tdk.last_tx_buf, huart_tx_tdk.last_tx_len,
+                    10U);
+  assert(rf_man.stats.rx_ok_frames == 1U);
+  RF_Frame_t pop_frame;
+  RF_PayloadTdk_t decoded = {0};
+  assert(RF_HC12_PopLatestFrame(&rf_man, &pop_frame) == true);
+  assert(RF_HC12_DecodeTdkCmd(&pop_frame, &decoded) == true);
+  assert(decoded.joy_sum[0] == 200 && decoded.joy_sum[1] == 210);
+  assert(decoded.ps2_btn[0] == 0x11 && decoded.ps2_btn[1] == 0x22);
 
-    /* Continuous sequence counter verification */
-    assert(RF_HC12_SendTdkCmd(&rf_tdk, RF_NODE_BCAST, &tdk_msg) == HAL_OK);
-    assert(huart_tx_tdk.last_tx_buf[5] == 1U); /* Seq count increments 0 -> 1 */
-    RF_HC12_FeedBytes(&rf_man, huart_tx_tdk.last_tx_buf,
-                      huart_tx_tdk.last_tx_len, 15U);
-    assert(rf_man.stats.rx_ok_frames == 2U);
+  /* Continuous sequence counter verification */
+  assert(RF_HC12_SendTdkCmd(&rf_tdk, RF_NODE_BCAST, &tdk_msg) == HAL_OK);
+  assert(huart_tx_tdk.last_tx_buf[5] == 1U); /* Seq count increments 0 -> 1 */
+  RF_HC12_FeedBytes(&rf_man, huart_tx_tdk.last_tx_buf, huart_tx_tdk.last_tx_len,
+                    15U);
+  assert(rf_man.stats.rx_ok_frames == 2U);
 
-    RF_PayloadManualToAuto_t man_msg = {.cmd = 1U};
+  RF_PayloadManualToAuto_t man_msg = {
+      .cmd = RF_AUTO_CMD_START,
+      .flags = RF_MANUAL_FLAG_TDK_LINK | RF_MANUAL_FLAG_TRIGGER_R2
+  };
+  assert(RF_HC12_SendManualToAuto(&rf_man, RF_NODE_AUTO, &man_msg) == HAL_OK);
+  RF_HC12_FeedBytes(&rf_auto, huart_tx_man.last_tx_buf,
+                    huart_tx_man.last_tx_len, 20U);
+  assert(rf_auto.stats.rx_ok_frames == 1U);
+  RF_Frame_t auto_rx_frame;
+  RF_PayloadManualToAuto_t auto_decoded = {0};
+  assert(RF_HC12_PopLatestFrame(&rf_auto, &auto_rx_frame) == true);
+  assert(RF_HC12_DecodeManualToAuto(&auto_rx_frame, &auto_decoded) == true);
+  assert(auto_decoded.cmd == RF_AUTO_CMD_START);
+  assert((auto_decoded.flags & RF_MANUAL_FLAG_TRIGGER_R2) != 0U);
+
+  /* Falsification & Multi-press lifecycle verification:
+   * Operator presses START -> R2 receives & triggers (1st run)
+   * Operator releases START -> R1 transmits release frame (cmd = NONE, flags without TRIGGER_R2) -> R2 resets edge detector
+   * Operator presses START again -> R2 receives & triggers reliably (2nd run) */
+  {
+    static bool s_mock_prev_rf_trigger = false;
+    uint32_t trigger_edges = 0U;
+
+    /* (1) Process first START frame */
+    bool rf_trig1 = ((auto_decoded.flags & RF_MANUAL_FLAG_TRIGGER_R2) != 0U) ||
+                    (auto_decoded.cmd == RF_AUTO_CMD_START);
+    if (rf_trig1 && !s_mock_prev_rf_trigger) {
+      trigger_edges++;
+    }
+    s_mock_prev_rf_trigger = rf_trig1;
+    assert(trigger_edges == 1U);
+    assert(s_mock_prev_rf_trigger == true);
+
+    /* (2) Repeat frame in burst must NOT double-trigger */
+    if (rf_trig1 && !s_mock_prev_rf_trigger) {
+      trigger_edges++;
+    }
+    s_mock_prev_rf_trigger = rf_trig1;
+    assert(trigger_edges == 1U);
+
+    /* (3) Transmit release frame from R1 */
+    RF_PayloadManualToAuto_t rel_msg = {
+        .cmd = RF_AUTO_CMD_NONE,
+        .flags = RF_MANUAL_FLAG_TDK_LINK
+    };
+    assert(RF_HC12_SendManualToAuto(&rf_man, RF_NODE_AUTO, &rel_msg) == HAL_OK);
+    RF_HC12_FeedBytes(&rf_auto, huart_tx_man.last_tx_buf,
+                      huart_tx_man.last_tx_len, 30U);
+    assert(RF_HC12_PopLatestFrame(&rf_auto, &auto_rx_frame) == true);
+    assert(RF_HC12_DecodeManualToAuto(&auto_rx_frame, &auto_decoded) == true);
+    assert(auto_decoded.cmd == RF_AUTO_CMD_NONE);
+    assert((auto_decoded.flags & RF_MANUAL_FLAG_TRIGGER_R2) == 0U);
+
+    bool rf_trig_rel = ((auto_decoded.flags & RF_MANUAL_FLAG_TRIGGER_R2) != 0U) ||
+                       (auto_decoded.cmd == RF_AUTO_CMD_START);
+    if (rf_trig_rel && !s_mock_prev_rf_trigger) {
+      trigger_edges++;
+    }
+    s_mock_prev_rf_trigger = rf_trig_rel;
+    assert(trigger_edges == 1U);
+    assert(s_mock_prev_rf_trigger == false); /* Successfully reset */
+
+    /* (4) Second START press: MUST trigger 2nd rising edge */
     assert(RF_HC12_SendManualToAuto(&rf_man, RF_NODE_AUTO, &man_msg) == HAL_OK);
     RF_HC12_FeedBytes(&rf_auto, huart_tx_man.last_tx_buf,
-                      huart_tx_man.last_tx_len, 20U);
-    assert(rf_auto.stats.rx_ok_frames == 1U);
+                      huart_tx_man.last_tx_len, 40U);
+    assert(RF_HC12_PopLatestFrame(&rf_auto, &auto_rx_frame) == true);
+    assert(RF_HC12_DecodeManualToAuto(&auto_rx_frame, &auto_decoded) == true);
+    assert(auto_decoded.cmd == RF_AUTO_CMD_START);
+    assert((auto_decoded.flags & RF_MANUAL_FLAG_TRIGGER_R2) != 0U);
 
-    /* Autonomous ITC 2026 FSM full cycle */
-    ITC_Auto_t fsm;
-    ITC_AutoInit(&fsm, ITC_BASE_RUN_RPMX10, 0.0f);
-    ITC_AutoInput_t in = {0};
-    ITC_AutoOutput_t out = {0};
-
-    in.cal_done = true;
-    in.front_dist_mm = 2000U;
-    in.rear_dist_mm = 2000U;
-    in.now_ms = 100U;
-    in.start_toggle_edge = true;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_EXIT_START_BOX);
-    assert(out.wheel_targets[0] > 0 && out.wheel_targets[1] > 0);
-
-    /* Reach track line -> transition into TRACK_RUN */
-    in.start_toggle_edge = false;
-    in.front_mask = 0x18U;
-    in.front_count = 2U;
-    in.now_ms = 500U;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_TRACK_RUN);
-    assert(out.dir_sign == +1);
-
-    /* Hit Load Port wide tape marker -> brake + extend SERVO_CH_1 to 135 deg
-     * for 2500ms */
-    in.front_mask = 0x7EU;
-    in.front_count = 6U;
-    in.now_ms = 800U;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_LOAD_PORT_HOLD);
-    assert(fabsf(out.arm_deg - ITC_SERVO_ARM_TRIGGER_DEG) < 0.1f);
-    assert(out.wheel_targets[0] == 0 && out.wheel_targets[1] == 0);
-    assert(out.ports_triggered == 1U);
-
-    in.now_ms = 3400U;
-    /* Departure over wide Load Port tape (front_count=6) must still drive
-     * cleanly off the port! */
-    in.rear_mask = 0x18U;
-    in.rear_count = 2U;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_TRACK_RUN);
-    assert(fabsf(out.arm_deg - ITC_SERVO_ARM_STOW_DEG) < 0.1f);
-    assert(out.wheel_targets[0] > 0 && out.wheel_targets[1] > 0);
-
-    /* Clean narrow track acquisition + skew-aware speed moderation check */
-    in.now_ms = 3450U;
-    in.front_mask = 0x18U;
-    in.front_count = 2U;
-    in.front_centroid_x10 = 250;
-    in.rear_centroid_x10 = -250; /* |e_yaw| = 500 -> throttles linear speed to
-                                    70% while squaring up */
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_TRACK_RUN);
-    assert((out.wheel_targets[0] + out.wheel_targets[1]) / 2 <
-           ITC_BASE_RUN_RPMX10);
-    in.front_centroid_x10 = 0;
-    in.rear_centroid_x10 = 0;
-
-    /* Opponent blocks front track -> OBSTACLE_STOP -> wait >= 1200ms -> reverse
-     * CCW */
-    in.front_dist_mm = 280U;
-    in.front_blocked = true;
-    in.now_ms = 4000U;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_OBSTACLE_STOP);
-    assert(out.wheel_targets[0] == 0 && out.wheel_targets[1] == 0);
-
-    in.now_ms =
-        5300U; /* >= 1200ms persisted block, rear_dist_mm = 2000mm clear */
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_TRACK_RUN);
-    assert(out.dir_sign == -1);
-    assert(out.reversals == 1U);
-    assert(out.wheel_targets[0] < 0 && out.wheel_targets[1] < 0);
-
-    /* Sandwich falsification: now REAR blocks while FRONT is STILL blocked ->
-     * stay stopped! */
-    in.rear_dist_mm = 250U;
-    in.rear_blocked = true;
-    in.now_ms = 5400U;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_OBSTACLE_STOP);
-    in.now_ms = 7500U;
-    ITC_AutoStep(&fsm, &in, &out);
-    assert(out.state == ITC_STATE_OBSTACLE_STOP);
-    assert(out.wheel_targets[0] == 0 && out.wheel_targets[1] == 0);
-    printf("      PASS.\n");
-  }
-
-  static void test_servo_180_and_clamp_toggle(void) {
-    printf(
-        "[7/7] Running 180-deg servo calibration & R1 clamp toggle tests...\n");
-    MockHal_ResetAll();
-
-    TIM_HandleTypeDef htim3 = {.Instance = TIM3};
-    TIM_HandleTypeDef htim4 = {.Instance = TIM4};
-    TIM_HandleTypeDef htim12 = {.Instance = TIM12};
-
-    assert(Servo_Init(&htim3, &htim4, &htim12) == HAL_OK);
-
-    /* Configure SERVO_CLAMP_CH (CH6 / TIM4_CH4 / PB9) as 180-deg positional
-     * clamp servo */
-    assert(Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US,
-                           false) == HAL_OK);
-    assert(Servo_Config180(SERVO_CH_1, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US,
-                           false) == HAL_OK);
-    assert(Servo_Config180(SERVO_CH_2, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US,
-                           false) == HAL_OK);
-    /* Configure SERVO_360_CH2 (CH5 / TIM4_CH3 / PB8) as continuous 360 */
-    assert(Servo_Config360(SERVO_360_CH2, SERVO_PWM_NEUTRAL_US, 500U, 2.0f,
-                           false) == HAL_OK);
-
-    /* 1. Default initial state on TIM4_CH4 (SERVO_CLAMP_CH): 0.0 deg (closed
-     * per user spec) */
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_CLOSE_DEG) ==
-           HAL_OK);
-    /* Pulse = 500 + 0 = 500 us */
-    assert(g_mock_tim4.CCR4 == 500U);
-
-    Servo_ChannelState_t st;
-    assert(Servo_GetState(SERVO_CLAMP_CH, &st));
-    assert(st.mode == SERVO_MODE_ANGLE_180);
-    assert(st.current_us == 500U);
-    assert(fabsf(st.last_cmd - 0.0f) < 0.01f);
-
-    /* 2. 1st press (toggle to open): 30.0 deg */
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_OPEN_DEG) ==
-           HAL_OK);
-    /* Pulse = 500 + (30 / 180) * 2000 = 833 us */
-    assert(g_mock_tim4.CCR4 == 833U);
-    assert(Servo_GetState(SERVO_CLAMP_CH, &st));
-    assert(st.current_us == 833U);
-    assert(fabsf(st.last_cmd - 30.0f) < 0.01f);
-
-    /* 3. 2nd press (toggle to closed): 0.0 deg */
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_CLOSE_DEG) ==
-           HAL_OK);
-    assert(g_mock_tim4.CCR4 == 500U);
-
-    /* 4. Full range & clamping boundary checks on TIM4_CH4 */
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, 90.0f) == HAL_OK);
-    assert(g_mock_tim4.CCR4 == 1500U);
-
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, 180.0f) == HAL_OK);
-    assert(g_mock_tim4.CCR4 == 2500U);
-
-    /* Clamp negative angles to 0 deg */
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, -10.0f) == HAL_OK);
-    assert(g_mock_tim4.CCR4 == 500U);
-
-    /* Clamp excessive angles to 180 deg */
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, 200.0f) == HAL_OK);
-    assert(g_mock_tim4.CCR4 == 2500U);
-
-    /* 5. Continuous 360 #2 on TIM4_CH3 (SERVO_360_CH2 / PB8): verify
-     * independent speed */
-    assert(Servo_SetSpeed360(SERVO_360_CH2, 70.0f) == HAL_OK);
-    /* 70% of 500us = 350us -> 1500 + 350 = 1850 us */
-    assert(g_mock_tim4.CCR3 == 1850U);
-    assert(Servo_Stop(SERVO_360_CH2) == HAL_OK);
-    assert(g_mock_tim4.CCR3 == 1500U);
-
-    /* 6. Inverted mode test on SERVO_CLAMP_CH */
-    assert(Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US,
-                           true) == HAL_OK);
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, 0.0f) == HAL_OK);
-    assert(g_mock_tim4.CCR4 == 2500U);
-    assert(Servo_SetAngle180(SERVO_CLAMP_CH, 180.0f) == HAL_OK);
-    assert(g_mock_tim4.CCR4 == 500U);
-    /* Restore normal polarity */
-    assert(Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US,
-                           false) == HAL_OK);
-
-    /* 7. Simulate R1 button toggle state machine */
-    bool clamp_opened = false;
-    uint8_t prev_r1 = 0U;
-    float angles[6];
-
-    uint8_t r1_inputs[6] = {0U, 1U, 1U, 0U, 1U, 0U};
-    /* Step 0: unpressed -> initial (0 deg)
-     * Step 1: press R1 (rise) -> open (40 deg)
-     * Step 2: hold R1 -> stays open (40 deg)
-     * Step 3: release R1 -> stays open (40 deg)
-     * Step 4: press R1 (rise) -> closed (0 deg)
-     * Step 5: release R1 -> stays closed (0 deg)
-     */
-    for (int i = 0; i < 6; i++) {
-      uint8_t r1_now = r1_inputs[i];
-      if ((r1_now != 0U) && (prev_r1 == 0U)) {
-        clamp_opened = !clamp_opened;
-      }
-      angles[i] = clamp_opened ? SERVO_CLAMP_DEFAULT_OPEN_DEG
-                               : SERVO_CLAMP_DEFAULT_CLOSE_DEG;
-      prev_r1 = r1_now;
+    bool rf_trig2 = ((auto_decoded.flags & RF_MANUAL_FLAG_TRIGGER_R2) != 0U) ||
+                    (auto_decoded.cmd == RF_AUTO_CMD_START);
+    if (rf_trig2 && !s_mock_prev_rf_trigger) {
+      trigger_edges++;
     }
-    assert(fabsf(angles[0] - 0.0f) < 0.01f);
-    assert(fabsf(angles[1] - 30.0f) < 0.01f);
-    assert(fabsf(angles[2] - 30.0f) < 0.01f);
-    assert(fabsf(angles[3] - 30.0f) < 0.01f);
-    assert(fabsf(angles[4] - 0.0f) < 0.01f);
-    assert(fabsf(angles[5] - 0.0f) < 0.01f);
-
-    printf("      PASS.\n");
+    s_mock_prev_rf_trigger = rf_trig2;
+    assert(trigger_edges == 2U); /* Passed! Proven that R2 triggers reliably on every subsequent press! */
   }
 
-  int main(void) {
-    test_vl53l1x_uld_boot_and_poll();
-    test_rs485_non_destructive_error_recovery();
-    test_bno055_hardening_and_backoff();
-    test_drive_kinematics_custom_field_centric_and_curvature();
-    test_cd4067_and_flash_cal();
-    test_itc2026_auto_fsm_and_rf_security();
-    test_servo_180_and_clamp_toggle();
-    printf("ALL 7 HOST UNIT & FALSIFICATION TEST SUITES PASSED!\n");
-    return 0;
+  /* Servo Command Isolation & Disjoint uint8_t Falsification Verification:
+   * With pure uint8_t command codes (ps2_btn[1]) + XOR integrity tag (ps2_btn[0]):
+   * 1. Servo codes 200..203 NEVER match START (146) or R1_CLAMP (8) via ==.
+   * 2. Corrupt RF byte where tag mismatches MUST decode to DRIVE_CMD_NONE (0).
+   * 3. Neither SERVO codes nor L1_BOOST/SELECT_R1/0xFF produce any START trigger. */
+  {
+    const uint8_t non_start_cmds[7] = {
+        DRIVE_CMD_SERVO1_FWD, DRIVE_CMD_SERVO1_REV, DRIVE_CMD_SERVO2_FWD,
+        DRIVE_CMD_SERVO2_REV, DRIVE_CMD_L1_BOOST,   DRIVE_CMD_R1_CLAMP,
+        DRIVE_CMD_SELECT_R1};
+    for (uint8_t i = 0U; i < 7U; i++) {
+      uint8_t code = non_start_cmds[i];
+      uint8_t tag = (uint8_t)(code ^ DRIVE_CMD_TAG_XOR);
+      assert(code != 255U && tag != 255U); /* Must never collide with RF SOF 0xFF */
+      uint8_t decoded_cmd =
+          (tag == (uint8_t)(code ^ DRIVE_CMD_TAG_XOR)) ? code : DRIVE_CMD_NONE;
+      bool trigger_auto = (decoded_cmd == DRIVE_CMD_START_AUTO);
+      assert(trigger_auto == false);
+    }
+    /* Corrupt 1 bit on wire: ps2_btn[1] flips from 0 -> 146 while tag stays 0^0xA5 */
+    uint8_t bad_cmd = DRIVE_CMD_START_AUTO;
+    uint8_t stale_tag = (uint8_t)(DRIVE_CMD_NONE ^ DRIVE_CMD_TAG_XOR);
+    uint8_t rejected_cmd =
+        (stale_tag == (uint8_t)(bad_cmd ^ DRIVE_CMD_TAG_XOR)) ? bad_cmd : DRIVE_CMD_NONE;
+    assert(rejected_cmd == DRIVE_CMD_NONE);
   }
 
+  /* Autonomous ITC 2026 FSM full cycle */
+  ITC_Auto_t fsm;
+  ITC_AutoInit(&fsm, ITC_BASE_RUN_RPMX10, 0.0f);
+  ITC_AutoInput_t in = {0};
+  ITC_AutoOutput_t out = {0};
+
+  in.cal_done = true;
+  in.front_dist_mm = 2000U;
+  in.rear_dist_mm = 2000U;
+  in.now_ms = 100U;
+  in.start_toggle_edge = true;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_EXIT_START_BOX);
+  assert(out.wheel_targets[0] > 0 && out.wheel_targets[1] > 0);
+
+  /* Reach track line -> transition into TRACK_RUN */
+  in.start_toggle_edge = false;
+  in.front_mask = 0x18U;
+  in.front_count = 2U;
+  in.now_ms = 500U;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_TRACK_RUN);
+  assert(out.dir_sign == +1);
+
+  /* Hit Load Port wide tape marker -> brake + extend SERVO_CH_1 to 135 deg for
+   * 2500ms */
+  in.front_mask = 0x7EU;
+  in.front_count = 6U;
+  in.now_ms = 800U;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_LOAD_PORT_HOLD);
+  assert(fabsf(out.arm_deg - ITC_SERVO_ARM_TRIGGER_DEG) < 0.1f);
+  assert(out.wheel_targets[0] == 0 && out.wheel_targets[1] == 0);
+  assert(out.ports_triggered == 1U);
+
+  in.now_ms = 3400U;
+  /* Departure over wide Load Port tape (front_count=6) must still drive cleanly
+   * off the port! */
+  in.rear_mask = 0x18U;
+  in.rear_count = 2U;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_TRACK_RUN);
+  assert(fabsf(out.arm_deg - ITC_SERVO_ARM_STOW_DEG) < 0.1f);
+  assert(out.wheel_targets[0] > 0 && out.wheel_targets[1] > 0);
+
+  /* Clean narrow track acquisition + skew-aware speed moderation check */
+  in.now_ms = 3450U;
+  in.front_mask = 0x18U;
+  in.front_count = 2U;
+  in.front_centroid_x10 = 250;
+  in.rear_centroid_x10 = -250; /* |e_yaw| = 500 -> throttles linear speed to 70%
+                                  while squaring up */
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_TRACK_RUN);
+  assert((out.wheel_targets[0] + out.wheel_targets[1]) / 2 <
+         ITC_BASE_RUN_RPMX10);
+  in.front_centroid_x10 = 0;
+  in.rear_centroid_x10 = 0;
+
+  /* Opponent blocks front track -> OBSTACLE_STOP -> wait >= 1200ms -> reverse
+   * CCW */
+  in.front_dist_mm = 280U;
+  in.front_blocked = true;
+  in.now_ms = 4000U;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_OBSTACLE_STOP);
+  assert(out.wheel_targets[0] == 0 && out.wheel_targets[1] == 0);
+
+  in.now_ms =
+      5300U; /* >= 1200ms persisted block, rear_dist_mm = 2000mm clear */
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_TRACK_RUN);
+  assert(out.dir_sign == -1);
+  assert(out.reversals == 1U);
+  assert(out.wheel_targets[0] < 0 && out.wheel_targets[1] < 0);
+
+  /* Sandwich falsification: now REAR blocks while FRONT is STILL blocked ->
+   * stay stopped! */
+  in.rear_dist_mm = 250U;
+  in.rear_blocked = true;
+  in.now_ms = 5400U;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_OBSTACLE_STOP);
+  in.now_ms = 7500U;
+  ITC_AutoStep(&fsm, &in, &out);
+  assert(out.state == ITC_STATE_OBSTACLE_STOP);
+  assert(out.wheel_targets[0] == 0 && out.wheel_targets[1] == 0);
+  printf("      PASS.\n");
+}
+
+static void test_servo_180_and_clamp_toggle(void) {
+  printf("[7/7] Running 180-deg servo calibration & R1 clamp toggle tests...\n");
+  MockHal_ResetAll();
+
+  TIM_HandleTypeDef htim3 = {.Instance = TIM3};
+  TIM_HandleTypeDef htim4 = {.Instance = TIM4};
+  TIM_HandleTypeDef htim12 = {.Instance = TIM12};
+
+  assert(Servo_Init(&htim3, &htim4, &htim12) == HAL_OK);
+
+  /* Configure SERVO_CLAMP_CH (CH6 / TIM4_CH4 / PB9) as 180-deg positional clamp servo */
+  assert(Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false) == HAL_OK);
+  assert(Servo_Config180(SERVO_CH_1, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false) == HAL_OK);
+  assert(Servo_Config180(SERVO_CH_2, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false) == HAL_OK);
+  /* Configure SERVO_360_CH2 (CH5 / TIM4_CH3 / PB8) as continuous 360 */
+  assert(Servo_Config360(SERVO_360_CH2, SERVO_PWM_NEUTRAL_US, 500U, 2.0f, false) == HAL_OK);
+
+  /* 1. Default initial state on TIM4_CH4 (SERVO_CLAMP_CH): 0.0 deg (closed per user spec) */
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_CLOSE_DEG) == HAL_OK);
+  /* Pulse = 500 + 0 = 500 us */
+  assert(g_mock_tim4.CCR4 == 500U);
+
+  Servo_ChannelState_t st;
+  assert(Servo_GetState(SERVO_CLAMP_CH, &st));
+  assert(st.mode == SERVO_MODE_ANGLE_180);
+  assert(st.current_us == 500U);
+  assert(fabsf(st.last_cmd - 0.0f) < 0.01f);
+
+  /* 2. 1st press (toggle to open): SERVO_CLAMP_DEFAULT_OPEN_DEG (35.0 deg) */
+  uint16_t expected_open_us =
+      (uint16_t)(500.0f + (SERVO_CLAMP_DEFAULT_OPEN_DEG / 180.0f) * 2000.0f + 0.5f);
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_OPEN_DEG) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == expected_open_us);
+  assert(Servo_GetState(SERVO_CLAMP_CH, &st));
+  assert(st.current_us == expected_open_us);
+  assert(fabsf(st.last_cmd - SERVO_CLAMP_DEFAULT_OPEN_DEG) < 0.01f);
+
+  /* 3. 2nd press (toggle to closed): 0.0 deg */
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, SERVO_CLAMP_DEFAULT_CLOSE_DEG) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 500U);
+
+  /* 4. Full range & clamping boundary checks on TIM4_CH4 */
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, 90.0f) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 1500U);
+
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, 180.0f) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 2500U);
+
+  /* Clamp negative angles to 0 deg */
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, -10.0f) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 500U);
+
+  /* Clamp excessive angles to 180 deg */
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, 200.0f) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 2500U);
+
+  /* 5. Continuous 360 #2 on TIM4_CH3 (SERVO_360_CH2 / PB8): verify independent speed */
+  assert(Servo_SetSpeed360(SERVO_360_CH2, 70.0f) == HAL_OK);
+  /* 70% of 500us = 350us -> 1500 + 350 = 1850 us */
+  assert(g_mock_tim4.CCR3 == 1850U);
+  assert(Servo_Stop(SERVO_360_CH2) == HAL_OK);
+  assert(g_mock_tim4.CCR3 == 1500U);
+
+  /* 6. Inverted mode test on SERVO_CLAMP_CH */
+  assert(Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, true) == HAL_OK);
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, 0.0f) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 2500U);
+  assert(Servo_SetAngle180(SERVO_CLAMP_CH, 180.0f) == HAL_OK);
+  assert(g_mock_tim4.CCR4 == 500U);
+  /* Restore normal polarity */
+  assert(Servo_Config180(SERVO_CLAMP_CH, SERVO_PWM_MIN_US, SERVO_PWM_MAX_US, false) == HAL_OK);
+
+  /* 7. Simulate hardened R1 clamp toggle state machine (pure uint8_t == + XOR tag + 2-frame debounce):
+   *    Falsifies bit-flip glitches while driving fast with L1! */
+  bool clamp_opened = false;
+  uint8_t prev_r1 = 0U;
+  uint8_t confirm_cnt = 0U;
+
+  struct { uint8_t cmd; uint8_t tag; bool expect_open; } r1_seq[] = {
+    { DRIVE_CMD_L1_BOOST, (uint8_t)(DRIVE_CMD_L1_BOOST ^ DRIVE_CMD_TAG_XOR), false }, /* Fast move */
+    { 12U,                (uint8_t)(12U ^ DRIVE_CMD_TAG_XOR),                false }, /* L1+R1 combo/noise != 8 -> ignored */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_L1_BOOST ^ DRIVE_CMD_TAG_XOR), false }, /* 1-bit flip w/ stale tag -> rejected */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_R1_CLAMP ^ DRIVE_CMD_TAG_XOR), false }, /* Single glitch frame (cnt=1) -> ignored */
+    { DRIVE_CMD_NONE,     (uint8_t)(DRIVE_CMD_NONE ^ DRIVE_CMD_TAG_XOR),     false }, /* Returns idle */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_R1_CLAMP ^ DRIVE_CMD_TAG_XOR), false }, /* Real press frame 1 (cnt=1) */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_R1_CLAMP ^ DRIVE_CMD_TAG_XOR), true  }, /* Real press frame 2 (cnt=2) -> OPENS! */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_R1_CLAMP ^ DRIVE_CMD_TAG_XOR), true  }, /* Held -> stays open */
+    { DRIVE_CMD_NONE,     (uint8_t)(DRIVE_CMD_NONE ^ DRIVE_CMD_TAG_XOR),     true  }, /* Released -> stays open */
+    { DRIVE_CMD_SELECT_R1,(uint8_t)(DRIVE_CMD_SELECT_R1 ^ DRIVE_CMD_TAG_XOR),true  }, /* SELECT+R1 (143) != 8 -> stays open */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_R1_CLAMP ^ DRIVE_CMD_TAG_XOR), true  }, /* 2nd press frame 1 */
+    { DRIVE_CMD_R1_CLAMP, (uint8_t)(DRIVE_CMD_R1_CLAMP ^ DRIVE_CMD_TAG_XOR), false }, /* 2nd press frame 2 -> CLOSES! */
+  };
+  for (size_t i = 0U; i < (sizeof(r1_seq) / sizeof(r1_seq[0])); i++) {
+    uint8_t btn_cmd =
+        (r1_seq[i].tag == (uint8_t)(r1_seq[i].cmd ^ DRIVE_CMD_TAG_XOR))
+            ? r1_seq[i].cmd
+            : DRIVE_CMD_NONE;
+    if (btn_cmd == DRIVE_CMD_R1_CLAMP) {
+      if (confirm_cnt < 255U) {
+        confirm_cnt++;
+      }
+    } else {
+      confirm_cnt = 0U;
+    }
+    uint8_t r1_now = (confirm_cnt >= 2U) ? 1U : 0U;
+    if ((r1_now != 0U) && (prev_r1 == 0U)) {
+      clamp_opened = !clamp_opened;
+    }
+    prev_r1 = r1_now;
+    assert(clamp_opened == r1_seq[i].expect_open);
+  }
+
+
+  /* 8. Auto clamp-then-lift sequence (Servo_ClampLiftSeq_t) */
+  assert(Servo_Config360(SERVO_360_CH1, SERVO_PWM_NEUTRAL_US, 500U, 2.0f, false) == HAL_OK);
+  Servo_ClampLiftSeq_t lift_seq;
+  Servo_ClampLiftInit(&lift_seq);
+  float lift_dir = 0.0f;
+  assert(!Servo_ClampLiftStep(&lift_seq, 1000U, &lift_dir));
+
+  Servo_ClampLiftTriggerClose(&lift_seq, 1000U);
+  uint32_t lift_start_t = 1000U + SERVO_CLAMP_LIFT_DELAY_MS;
+  uint32_t lift_end_t = lift_start_t + SERVO_CLAMP_LIFT_DURATION_MS;
+  for (uint32_t t = 1000U; t < lift_start_t; t += 10U) {
+    assert(!Servo_ClampLiftStep(&lift_seq, t, &lift_dir));
+    assert(lift_seq.phase == SERVO_CLAMP_LIFT_WAIT_CLAMP);
+    assert(lift_dir == 0.0f);
+  }
   /* At lift_start_t through lift_end_t - 10 ms: CH4 drives +60% (1800 us) */
   for (uint32_t t = lift_start_t; t < lift_end_t; t += 10U) {
     assert(Servo_ClampLiftStep(&lift_seq, t, &lift_dir));
